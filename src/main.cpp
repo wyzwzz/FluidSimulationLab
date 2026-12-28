@@ -3,13 +3,14 @@
 #include <iostream>
 
 int main(int argc, char** argv) try {
-    bool validation = false, vsync = false, volume = true, fire = true;
+    bool validation = false, vsync = false, volume = true, fire = false, water = true;
     Acceptance test;
     for (int i = 1; i < argc; i++) {
         std::string arg = argv[i];
-        if (arg == "--2d" || arg == "--3d" || arg == "--fire") {
+        if (arg == "--2d" || arg == "--3d" || arg == "--fire" || arg == "--water") {
             volume = arg != "--2d";
             fire = arg == "--fire";
+            water = arg == "--water";
         } else if (arg == "--validate")
             validation = true;
         else if (arg == "--vsync")
@@ -19,7 +20,7 @@ int main(int argc, char** argv) try {
             test.folder = argv[++i];
         } else
             throw std::runtime_error(
-                "Usage: FluidLab [--2d | --3d | --fire] [--validate] [--vsync] [--accept directory "
+                "Usage: FluidLab [--2d | --3d | --fire | --water] [--validate] [--vsync] [--accept directory "
                 "| --record directory]");
     }
     bool automated = !test.folder.empty();
@@ -27,17 +28,21 @@ int main(int argc, char** argv) try {
         fs::create_directories(test.folder);
     test.volume = volume;
     test.fire = fire;
+    test.water = water;
     Gpu gpu;
     gpu.init(validation, automated, vsync);
     {
         Fluid planar(gpu, false), spatial(gpu, true), flames(gpu, true, true);
-        Controls controls2D(false), controls3D(true), fireControls(true);
+        Fluid pool(gpu, true, false, true);
+        Controls controls2D(false), controls3D(true), fireControls(true), waterControls(true);
+        waterControls.setWater(0);
+        waterControls.iterations = 88;
         fireControls.setPreset(0);
         const auto shaders = fs::absolute(argv[0]).parent_path() / "shaders";
         int frame = 0;
         while (!glfwWindowShouldClose(gpu.window)) {
-            Fluid& fluid = !volume ? planar : fire ? flames : spatial;
-            Controls& c = !volume ? controls2D : fire ? fireControls : controls3D;
+            Fluid& fluid = !volume ? planar : water ? pool : fire ? flames : spatial;
+            Controls& c = !volume ? controls2D : water ? waterControls : fire ? fireControls : controls3D;
             if (!fluid.texture)
                 fluid.init(shaders);
             glfwPollEvents();
@@ -48,7 +53,9 @@ int main(int argc, char** argv) try {
 
             if (automated) {
                 test.sample(frame, gpu);
-                if (test.fire)
+                if (test.water)
+                    test.scriptWater(frame, c);
+                else if (test.fire)
                     test.scriptFire(frame, c);
                 else if (test.volume)
                     test.script3D(frame, c);
@@ -74,12 +81,19 @@ int main(int argc, char** argv) try {
             if (step)
                 c.p.time += c.p.dt;
             c.single = c.reset = false;
-            gpu.finish(automated ? (test.fire     ? test.captureFire(frame)
+            gpu.finish(automated ? (test.water    ? test.captureWater(frame)
+                                    : test.fire   ? test.captureFire(frame)
                                     : test.volume ? test.capture3D(frame)
                                                   : test.capture(frame))
                                  : fs::path{});
-            if (c.switchFire) {
-                fire = !(volume && fire);
+            if (c.switchWater) {
+                water = !(volume && water);
+                fire = false;
+                volume = true;
+                ++test.switches;
+            } else if (c.switchFire) {
+                fire = !(volume && !water && fire);
+                water = false;
                 volume = true;
                 ++test.switches;
             } else if (c.switchMode) {
@@ -88,7 +102,9 @@ int main(int argc, char** argv) try {
             }
             if (automated) {
                 if (!test.recording) {
-                    if (test.fire)
+                    if (test.water)
+                        test.inspectWater(frame, fluid);
+                    else if (test.fire)
                         test.inspectFire(frame, fluid);
                     else if (test.volume)
                         test.inspect3D(frame, fluid);

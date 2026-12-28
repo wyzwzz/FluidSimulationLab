@@ -173,8 +173,8 @@ bool Acceptance::report(const Gpu& gpu) {
         return false;
     std::ofstream out(folder / "timings.csv");
     out << "frame,wall_ms";
-    for (auto name : stageNames)
-        out << "," << name;
+    for (int i = 0; i < Stages; ++i)
+        out << "," << (water ? liquidNames[i] : stageNames[i]);
     out << ",render\n";
     double sum = 0;
     for (size_t i = 0; i < frameMs.size(); i++) {

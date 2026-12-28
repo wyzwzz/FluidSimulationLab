@@ -9,6 +9,11 @@ constexpr ImU32 accent = IM_COL32(88, 232, 201, 255);
 const char* modes[] = {"彩色烟雾", "速度方向", "压力", "投影前散度", "投影后散度", "涡量", "温度"};
 const char* views[] = {"体积烟雾", "密度积分", "光源透射率", "温度", "三维速度"};
 const char* fireViews[] = {"火焰与烟雾", "燃料浓度", "温度场", "燃烧速率", "烟尘密度", "自发光"};
+const char* waterViews[] = {"水面与反射", "粒子深度", "水层厚度", "表面法线", "泡沫", "原始等深线"};
+const char* waterPresets[] = {"溃坝", "双向对撞", "水槽落块"};
+const char* waterLabels[] = {"初始粒子", "清空网格", "粒子到网格", "速度与外力", "计算散度",
+                             "压力迭代", "压力投影", "网格到粒子", "清空屏幕",   "深度与厚度",
+                             "横向平滑", "纵向平滑", "水面着色",   "绘制与界面"};
 const char* scenarios[] = {"篝火", "喷火器", "蜡烛"};
 const char* labels[] = {"速度平流", "涡量计算", "浮力与外力", "计算散度", "压力迭代", "压力投影", "物质输运",
                         "平流校正", "燃烧反应", "体积光照",   "场可视化", "辉光提取", "色调映射", "绘制与界面"};
@@ -148,9 +153,58 @@ void Controls::setPreset(int preset) {
     }
     reset = true;
 }
+void Controls::setWater(int preset) {
+    water = true;
+
+    liquid.preset = preset;
+    p.yaw = .53f;
+    p.pitch = .46f;
+    p.distance = 2.02f;
+    p.brush = .105f;
+    p.mode = 0;
+    reset = true;
+}
+void Controls::waterPanel() {
+    heading("液体实验");
+    for (int i = 0; i < 3; i++) {
+        if (i)
+            ImGui::SameLine();
+        bool selected = liquid.preset == i;
+        if (selected)
+            ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(.07f, .32f, .49f, 1));
+        if (ImGui::Button(waterPresets[i], {90, 29}))
+            setWater(i);
+        if (selected)
+            ImGui::PopStyleColor();
+    }
+    ImGui::TextColored(dim, "1,048,576 粒子    /    96 x 80 x 64");
+    slider("重力", liquid.gravity, 0, 170);
+    slider("FLIP 比例", liquid.flip, 0, 1);
+    ImGui::AlignTextToFramePadding();
+    ImGui::TextUnformatted("压力迭代");
+    ImGui::SameLine(85);
+    ImGui::SetNextItemWidth(155);
+    if (ImGui::SliderInt("##pressure", &iterations, 12, 120, "", ImGuiSliderFlags_AlwaysClamp))
+        iterations &= ~1;
+    ImGui::SameLine(248);
+    ImGui::Text("%d", iterations);
+    slider("搅动半径", p.brush, .035f, .22f);
+    heading("水面与光照");
+    slider("深度平滑", liquid.smoothing, 0, 9);
+    slider("吸收强度", liquid.absorption, 0, 2);
+    slider("折射强度", liquid.refraction, 0, 1);
+    slider("泡沫强度", liquid.foam, 0, 1);
+    ImGui::Checkbox("自动环绕", &orbit);
+}
 Params Controls::push() const {
     Params data = p;
-    if (fire) {
+    if (water) {
+        data.center = {liquid.gravity, liquid.flip};
+        data.wall = {liquid.foam, liquid.absorption};
+        data.radius = liquid.smoothing;
+        data.lift = liquid.refraction;
+        data.emit = liquid.preset;
+    } else if (fire) {
         // The fire pipeline uses the 2D obstacle and color slots for reaction parameters.
         data.center = {burn.rate, burn.ignition};
         data.wall = {burn.heat, burn.soot};
@@ -210,9 +264,12 @@ void Controls::draw(const Gpu& gpu, VkDescriptorSet texture) {
     ImVec2 end = {origin.x + side, origin.y + side};
     canvas->AddImage((ImTextureID)texture, origin, end);
     canvas->AddRect(origin, end, IM_COL32(31, 45, 61, 255));
-    const auto viewNames = fire ? fireViews : volume ? views : modes;
-    int viewCount = fire ? IM_ARRAYSIZE(fireViews) : volume ? IM_ARRAYSIZE(views) : IM_ARRAYSIZE(modes);
-    switchMode = switchFire = false;
+    const auto viewNames = water ? waterViews : fire ? fireViews : volume ? views : modes;
+    int viewCount = water    ? IM_ARRAYSIZE(waterViews)
+                    : fire   ? IM_ARRAYSIZE(fireViews)
+                    : volume ? IM_ARRAYSIZE(views)
+                             : IM_ARRAYSIZE(modes);
+    switchMode = switchFire = switchWater = false;
     if (!io.WantTextInput && !ImGui::IsAnyItemActive()) {
         if (ImGui::IsKeyPressed(ImGuiKey_Space, false))
             paused = !paused;
@@ -221,6 +278,7 @@ void Controls::draw(const Gpu& gpu, VkDescriptorSet texture) {
         if (ImGui::IsKeyPressed(ImGuiKey_R, false))
             reset = true;
         switchMode = ImGui::IsKeyPressed(ImGuiKey_F2, false);
+        switchWater = ImGui::IsKeyPressed(ImGuiKey_F4, false);
         switchFire = ImGui::IsKeyPressed(ImGuiKey_F3, false);
         if (fire) {
             if (ImGui::IsKeyPressed(ImGuiKey_F, false))
@@ -255,13 +313,17 @@ void Controls::draw(const Gpu& gpu, VkDescriptorSet texture) {
     ImGui::TextUnformatted("Fluid Lab");
     ImGui::PopFont();
     ImGui::Unindent(42);
-    ImGui::SameLine(176);
-    if (ImGui::Button(volume ? "2D" : "3D", {54, 30}))
+    ImGui::SameLine(158);
+    if (ImGui::Button(volume ? "2D" : "3D", {40, 30}))
         switchMode = true;
     ImGui::SameLine();
-    if (ImGui::Button(fire ? "烟雾" : "火焰", {68, 30}))
+    if (ImGui::Button(fire ? "烟雾" : "火焰", {49, 30}))
         switchFire = true;
-    ImGui::TextColored(dim, fire     ? "VULKAN    /    FIRE    /    128 x 128 x 128"
+    ImGui::SameLine();
+    if (ImGui::Button(water ? "烟雾" : "水体", {49, 30}))
+        switchWater = true;
+    ImGui::TextColored(dim, water    ? "VULKAN    /    FLIP    /    WATER"
+                            : fire   ? "VULKAN    /    FIRE    /    128 x 128 x 128"
                             : volume ? "VULKAN    /    3D MAC    /    128 x 128 x 128"
                                      : "VULKAN    /    2D MAC    /    1024 x 1024");
     ImGui::Spacing();
@@ -277,7 +339,9 @@ void Controls::draw(const Gpu& gpu, VkDescriptorSet texture) {
         reset = true;
     ImGui::SetNextItemWidth(-1);
     ImGui::Combo("##mode", &p.mode, viewNames, viewCount);
-    if (fire)
+    if (water)
+        waterPanel();
+    else if (fire)
         firePanel();
     else {
         if (volume) {
@@ -338,7 +402,8 @@ void Controls::draw(const Gpu& gpu, VkDescriptorSet texture) {
     ImGui::Separator();
     ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(8, volume ? 1.f : 3.f));
     for (int i = 0; i <= Stages; i++) {
-        if ((!volume && i == Lighting) || (!fire && (i == React || i == Bloom || i == Composite)))
+        if ((water && i == Seed) || (!volume && i == Lighting) ||
+            (!water && !fire && (i == React || i == Bloom || i == Composite)))
             continue;
         double val = i == Stages ? renderMs : smooth[i];
         auto pos = ImGui::GetCursorScreenPos();
@@ -346,7 +411,7 @@ void Controls::draw(const Gpu& gpu, VkDescriptorSet texture) {
         dl->AddRectFilled({pos.x + 94, y}, {pos.x + 207, y + 5}, IM_COL32(38, 53, 68, 255), 2);
         float length = float(113 * val / std::max(.0001, total));
         dl->AddRectFilled({pos.x + 94, y}, {pos.x + 94 + length, y + 5}, accent, 2);
-        ImGui::TextColored(dim, "%s", volume && i == Display ? "光线步进" : labels[i]);
+        ImGui::TextColored(dim, "%s", water ? waterLabels[i] : volume && i == Display ? "光线步进" : labels[i]);
         ImGui::SameLine(244);
         ImGui::Text("%.3f", val);
     }
@@ -382,13 +447,16 @@ void Controls::draw(const Gpu& gpu, VkDescriptorSet texture) {
         canvas->AddText({x, y}, col, text);
     };
     tag(origin.x + 24, origin.y + 22, viewNames[p.mode], fire ? IM_COL32(255, 174, 94, 255) : accent);
+    if (water)
+        tag(origin.x + 24, origin.y + 60, waterPresets[liquid.preset], IM_COL32(160, 211, 255, 255));
     if (fire)
         tag(origin.x + 24, origin.y + 60, scenarios[burn.preset], IM_COL32(236, 228, 215, 255));
     char clock[64];
     snprintf(clock, sizeof clock, "%s   /   %07.2f s", paused ? "PAUSED" : "LIVE", p.time);
     tag(end.x - 24 - ImGui::CalcTextSize(clock).x, origin.y + 22, clock, accent);
     tag(origin.x + 24, end.y - 39,
-        fire     ? "左键旋转    滚轮缩放    右键添火    F3 切至烟雾"
+        water    ? "左键旋转    滚轮缩放    右键搅动    1-6 切换视图"
+        : fire   ? "左键旋转    滚轮缩放    右键添火    F3 切至烟雾"
         : volume ? "左键旋转    滚轮缩放    右键注烟    F2 切至 2D"
                  : "左键绘制    右键搅动    拖动圆盘    1-7 切换视图",
         IM_COL32(199, 216, 232, 255));

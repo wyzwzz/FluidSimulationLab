@@ -1,6 +1,6 @@
 # Fluid Simulation Lab
 
-用 C++20 和 Vulkan 1.3 编写的实时流体实验室。默认启动 **128³ 火焰与燃烧**，提供篝火、喷火器和蜡烛预设。按 F3 在火焰与三维烟雾之间切换，按 F2 在当前三维模式与二维彩烟之间切换。三个模式分别保存模拟场和参数，仅当前模式推进。
+用 C++20 和 Vulkan 1.3 编写的实时流体实验室。默认启动 **百万粒子 FLIP 水体**。F4 在水体与三维烟雾间切换，F3 在火焰与三维烟雾间切换，F2 在二维彩烟与当前三维模式间切换。四种模式分别保存模拟场和参数，仅当前模式推进。
 
 ## 在 Windows 上运行
 
@@ -13,7 +13,21 @@
 
 第一次配置会从 GitHub 获取 GLFW 3.4 和 Dear ImGui 1.91.9b。离线时可将相同的官方源码压缩包放在 `build/glfw.zip` 与 `build/imgui.zip`，CMake 会核对 SHA-256。运行时保留 exe 同级的 `shaders/` 目录。默认优先使用 Immediate 呈现模式，启动参数 `--vsync` 可改为 FIFO。
 
-## 火焰与燃烧（默认或 `--fire`）
+## FLIP 液体与水面（默认或 `--water`）
+
+启动后可以看到左侧水柱坍塌、冲向对岸并回卷。选择「双向对撞」观察水流在中央相遇，选择「水槽落块」观察高处水块落入浅水池。切换或重新点击预设会重新布置粒子并复位相机。右键划过水面能把水挑起并沿拖动方向推动。
+
+| 操作 | 效果 |
+| --- | --- |
+| 左键拖动 / 滚轮 | 旋转相机 / 缩放 |
+| 右键按住或拖动 | 沿光标射线对附近水体施加向上和拖动方向的力 |
+| 空格 / N / R | 暂停或继续 / 单步 1⁄60 秒 / 重置当前预设的粒子与网格 |
+| 1 / 2 / 3 | 水面与反射 / 粒子深度 / 水层厚度 |
+| 4 / 5 / 6 | 重建法线 / 泡沫 / 原始等深线 |
+
+默认 FLIP 比例为 0.96，调到 0 可体验耗散更强的 PIC。提高压力迭代次数可减小求解残差。暂停后将深度平滑调至 0 可以看到单个粒子的球形轮廓。调低吸收强度能看到更多池底细节。折射控制池底图案的偏移，泡沫强度控制冲击产生的白沫。
+
+## 火焰与燃烧（`--fire`）
 
 启动后等待篝火稳定，按 I 关掉引火，观察燃料床利用余热维持燃烧。按 F 断供后，剩余燃料会继续燃烧一段时间，随后只留下余烟。等 3 秒再按 F 恢复供料，按 2 可以看到积聚的冷燃料。按 I 重新引火，按 1 返回火焰画面。
 
@@ -61,6 +75,7 @@
 
 - [Vulkan 与窗口](src/gpu.cpp) 管理动态渲染、交换链、同步、时间戳和按需读回。
 - [流体调度](src/fluid.cpp) 管理存储图像和描述符。每帧依次平流速度、计算旋度、施加外力、求散度、解压力、投影、输运和校正烟雾、生成可视化图像。
+- [液体模拟](shaders/water.comp) 在 96 × 80 × 64 的 MAC 网格与 1,048,576 个粒子间传递速度，包含自由表面压力求解、密度修正和槽壁碰撞。[水体渲染](shaders/surface.glsl) 在 1024² 屏幕空间累积深度与厚度，重建法线并计算菲涅耳反射、折射、吸收与泡沫。数值与交互检查见[水体验收代码](src/water_acceptance.cpp)。
 - [燃烧反应](shaders/combustion.glsl) 将烟尘、余热、未燃燃料和燃烧速率存入四通道浮点场，另存固定燃料床的余热。[火焰渲染](shaders/fire_render.glsl) 将自发光、烟尘消光和近似火光照明积分到 HDR 图，提取辉光并做色调映射。燃烧模式按需分配约 236.5 MiB 图像有效载荷。
 - [三维模拟](shaders/volume.comp) 在单位立方体上求解，Y 轴向上，速度按三个正向面存储。密度和温度共用双通道浮点纹理。压力采用六邻域加权 Jacobi，默认 36 次迭代。
 - [体积渲染](shaders/render.glsl) 先沿光源方向计算三维透射率，再从相机逐像素进行光线步进，累计单次散射与消光。照明阶段复用完成 MacCormack 校正后的预测纹理。三维场及 1024² 输出图的有效载荷约 172 MiB，另计二维资源、驱动分配和界面。
@@ -73,17 +88,18 @@
 ## 复现实机验收
 
 ```powershell
-.\build\FluidLab.exe --fire --validate --accept artifacts/m5-validation
-.\build\FluidLab.exe --fire --accept artifacts/m5-release
-.\build\FluidLab.exe --3d --validate --accept artifacts/m5-smoke
-.\build\FluidLab.exe --2d --validate --accept artifacts/m5-planar
+.\build\FluidLab.exe --water --validate --accept artifacts/m7-validation
+.\build\FluidLab.exe --water --accept artifacts/m7-release
+.\build\FluidLab.exe --fire --validate --accept artifacts/m7-fire
+.\build\FluidLab.exe --3d --validate --accept artifacts/m7-3d
+.\build\FluidLab.exe --2d --validate --accept artifacts/m7-2d
 ```
 
-每条命令在隐藏的 GLFW 窗口中提交 1,800 帧，输出 PPM 截图和逐帧 timings.csv。验证需要 SDK 中的 Khronos 验证层。检查失败会返回非零退出码。性能另按采样结果评估。火焰前 1,100 帧、三维烟雾前 700 帧包含固定步长和模式切换测试，后续使用实际帧间隔。详见 [M5 实机验收](docs/M5.md)、 [M3–M4 实机验收](docs/M3-M4.md) 和 [M0–M2 实机验收](docs/M0-M2.md)。
+每条命令在隐藏的 GLFW 窗口中提交 1,800 帧，输出 PPM 截图和逐帧 timings.csv。验证需要 SDK 中的 Khronos 验证层。检查失败会返回非零退出码。性能另按采样结果评估。水体前 1,000 帧、火焰前 1,100 帧、三维烟雾前 700 帧包含固定步长和模式切换测试，后续使用实际帧间隔。详见 [M6–M7 实机验收](docs/M6-M7.md)、[M5 实机验收](docs/M5.md)、 [M3–M4 实机验收](docs/M3-M4.md) 和 [M0–M2 实机验收](docs/M0-M2.md)。
 
-以下命令录制 10 秒燃烧演示，每两步采集一帧。将 `--fire` 替换为 `--3d` 或 `--2d` 可录制烟雾。300 张临时 PPM 约占 1 GB，FFmpeg 仅用于编码回放。
+以下命令录制 10 秒水体演示，每两步采集一帧。将 `--water` 替换为 `--fire`、`--3d` 或 `--2d` 可录制其他模式。300 张临时 PPM 约占 1 GB，FFmpeg 仅用于编码回放。
 
 ```powershell
-.\build\FluidLab.exe --fire --record build/capture
+.\build\FluidLab.exe --water --record build/capture
 ffmpeg -framerate 30 -i "build/capture/take-%d.ppm" -c:v libx264 -crf 16 -pix_fmt yuv420p build/FluidLab.mp4
 ```

@@ -14,6 +14,19 @@ constexpr VkFormat volumeFormats[FieldCount] = {VK_FORMAT_R32G32B32A32_SFLOAT, V
                                                 VK_FORMAT_R32_SFLOAT,          VK_FORMAT_R32_SFLOAT,
                                                 VK_FORMAT_R32G32_SFLOAT,       VK_FORMAT_R32G32_SFLOAT,
                                                 VK_FORMAT_R32G32_SFLOAT,       VK_FORMAT_R8G8B8A8_UNORM};
+constexpr VkFormat waterFormats[LiquidFields] = {VK_FORMAT_R32G32B32A32_SFLOAT,
+                                                 VK_FORMAT_R32G32B32A32_SFLOAT,
+                                                 VK_FORMAT_R32_SINT,
+                                                 VK_FORMAT_R32G32_SFLOAT,
+                                                 VK_FORMAT_R32_SFLOAT,
+                                                 VK_FORMAT_R32_SFLOAT,
+                                                 VK_FORMAT_R32G32B32A32_SFLOAT,
+                                                 VK_FORMAT_R32G32B32A32_SFLOAT,
+                                                 VK_FORMAT_R32_UINT,
+                                                 VK_FORMAT_R8G8B8A8_UNORM,
+                                                 VK_FORMAT_R32_UINT,
+                                                 VK_FORMAT_R32G32_SFLOAT,
+                                                 VK_FORMAT_R32G32_SFLOAT};
 constexpr Field sampled[] = {Velocity, Dye, Predictor};
 constexpr int baseBindings = FieldCount + int(std::size(sampled));
 constexpr Field fireImages[] = {Hdr, Glow, Hdr, Glow,
@@ -54,21 +67,27 @@ VkPipeline compile(Gpu& gpu, VkPipelineLayout layout, const fs::path& file) {
 } // namespace
 void Fluid::init(const fs::path& path) {
     auto device = gpu.device;
-    const int imageCount = fire ? FireFieldCount : FieldCount;
-    const int bindingCount = fire ? maxBindings : baseBindings;
+    const int imageCount = water ? int(LiquidFields) : fire ? FireFieldCount : FieldCount;
+    const int bindingCount = water ? imageCount + 2 : fire ? maxBindings : baseBindings;
     for (int i = 0; i < imageCount; i++) {
         auto& img = fields[i];
         VkImageCreateInfo info{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
-        bool spatial = volume && (i < Output || i == Hearth);
+        bool spatial = water ? i < Positions : volume && (i < Output || i == Hearth);
         info.imageType = spatial ? VK_IMAGE_TYPE_3D : VK_IMAGE_TYPE_2D;
-        info.format = i >= Hdr ? VK_FORMAT_R16G16B16A16_SFLOAT : volume ? volumeFormats[i] : formats[i];
-        if (i == Hearth)
-            info.format = VK_FORMAT_R32_SFLOAT;
-        if (fire && i >= Dye && i <= Corrected)
-            info.format = VK_FORMAT_R32G32B32A32_SFLOAT;
-        info.extent = spatial ? VkExtent3D{VolumeN, VolumeN, VolumeN} : VkExtent3D{N, N, 1};
-        if (i == Glow)
-            info.extent = {N / 4, N / 4, 1};
+        if (water) {
+            info.format = waterFormats[i];
+            info.extent =
+                spatial ? VkExtent3D{GridX, GridY, GridZ * (i == Accum ? 8u : 1u)} : VkExtent3D{N, N, 1};
+        } else {
+            info.format = i >= Hdr ? VK_FORMAT_R16G16B16A16_SFLOAT : volume ? volumeFormats[i] : formats[i];
+            if (i == Hearth)
+                info.format = VK_FORMAT_R32_SFLOAT;
+            if (fire && i >= Dye && i <= Corrected)
+                info.format = VK_FORMAT_R32G32B32A32_SFLOAT;
+            info.extent = spatial ? VkExtent3D{VolumeN, VolumeN, VolumeN} : VkExtent3D{N, N, 1};
+            if (i == Glow)
+                info.extent = {N / 4, N / 4, 1};
+        }
         info.mipLevels = info.arrayLayers = 1;
         info.samples = VK_SAMPLE_COUNT_1_BIT;
         info.usage = VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT |
@@ -91,7 +110,8 @@ void Fluid::init(const fs::path& path) {
     VkDescriptorSetLayoutBinding b[maxBindings]{};
     for (uint32_t i = 0; i < uint32_t(bindingCount); i++)
         b[i] = {i,
-                (i < FieldCount || i == baseBindings + 4 || (i >= baseBindings && i < baseBindings + 2))
+                (water ? i < uint32_t(imageCount)
+                       : i < FieldCount || i == baseBindings + 4 || (i >= baseBindings && i < baseBindings + 2))
                     ? VK_DESCRIPTOR_TYPE_STORAGE_IMAGE
                     : VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
                 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
@@ -108,7 +128,7 @@ void Fluid::init(const fs::path& path) {
     pi.pPoolSizes = counts;
     check(vkCreateDescriptorPool(device, &pi, nullptr, &pool));
     // Two independent flips: dye across frames and pressure across iterations.
-    for (int d = 0; d < 2; d++)
+    for (int d = 0; d < (water ? 1 : 2); d++)
         for (int p = 0; p < 2; p++) {
             VkDescriptorSetAllocateInfo ai{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
             ai.descriptorPool = pool;
@@ -117,9 +137,11 @@ void Fluid::init(const fs::path& path) {
             auto& set = sets[d][p];
             check(vkAllocateDescriptorSets(device, &ai, &set));
             for (int i = 0; i < bindingCount; i++) {
-                int f = i >= baseBindings ? int(fireImages[i - baseBindings])
-                        : i < FieldCount  ? i
-                                          : int(sampled[i - FieldCount]);
+                // Water has one storage binding per image followed by two filtered MAC views.
+                int f = water               ? (i < imageCount ? i : i - imageCount)
+                        : i >= baseBindings ? int(fireImages[i - baseBindings])
+                        : i < FieldCount    ? i
+                                            : int(sampled[i - FieldCount]);
                 if (p && (f == Pressure || f == Scratch))
                     f = Pressure + Scratch - f;
                 if (d && (f == Dye || f == Corrected))
@@ -142,6 +164,10 @@ void Fluid::init(const fs::path& path) {
     li.pPushConstantRanges = &range;
     check(vkCreatePipelineLayout(device, &li, nullptr, &layout));
     for (int i = 0; i < Stages; i++) {
+        if (water) {
+            passes[i] = compile(gpu, layout, path / ("water-" + std::string(liquidNames[i]) + ".spv"));
+            continue;
+        }
         if (!fire && (i == React || i == Bloom || i == Composite))
             continue;
         if (!volume && i == Lighting)
@@ -178,6 +204,10 @@ void Fluid::record(const Params& params, int iterations, bool step, bool reset) 
     } else
         barrier(cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, compute);
     vkCmdPushConstants(cmd, layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof params, &params);
+    if (water) {
+        recordWater(iterations, step, reset);
+        return;
+    }
     // Even Jacobi counts always leave the final solution in Pressure.
     for (int i = 0; i < Stages; i++) {
         if (passes[i] && (step || i >= Lighting)) {
@@ -197,6 +227,26 @@ void Fluid::record(const Params& params, int iterations, bool step, bool reset) 
             }
             if (i == Correct || i == React)
                 current = 1 - current;
+        }
+        gpu.stamp(i + 1);
+    }
+}
+void Fluid::recordWater(int iterations, bool step, bool reset) {
+    auto cmd = gpu.cmd;
+    constexpr auto compute = VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT;
+    for (int i = 0; i < LiquidPassCount; i++) {
+        if (i == Seed ? reset : i >= ClearScreen || step) {
+            vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, passes[i]);
+            int count = i == Poisson ? 2 * (iterations / 2) : 1;
+            for (int k = 0; k < count; k++) {
+                vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, layout, 0, 1, &sets[0][k % 2], 0,
+                                        nullptr);
+                if (i >= ClearGrid && i <= Gradient && i != Scatter)
+                    vkCmdDispatch(cmd, GridX / 8, GridY / 8, GridZ / 4);
+                else
+                    vkCmdDispatch(cmd, N / 16, N / 16, 1);
+                barrier(cmd, compute, i == Shade ? VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT : compute);
+            }
         }
         gpu.stamp(i + 1);
     }

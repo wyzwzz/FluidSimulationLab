@@ -32,6 +32,27 @@ inline constexpr const char* stageNames[] = {"advect",  "curl",      "force",   
                                              "display", "bloom",     "composite"};
 static_assert(std::size(stageNames) == Stages);
 
+constexpr uint32_t GridX = 96, GridY = 80, GridZ = 64;
+enum LiquidPass {
+    Seed,
+    ClearGrid,
+    Scatter,
+    Normalize,
+    Flux,
+    Poisson,
+    Gradient,
+    Gather,
+    ClearScreen,
+    Splat,
+    BlurX,
+    BlurY,
+    Shade,
+    LiquidPassCount
+};
+inline constexpr const char* liquidNames[] = {"seed",    "clearGrid", "scatter", "normalize",   "flux",
+                                              "poisson", "gradient",  "gather",  "clearScreen", "splat",
+                                              "blurX",   "blurY",     "shade"};
+static_assert(std::size(liquidNames) == LiquidPassCount && std::size(liquidNames) == Stages);
 void check(VkResult r);
 
 struct Image {
@@ -114,6 +135,24 @@ enum Field {
     Hearth,
     FireFieldCount
 };
+enum LiquidField {
+    OldMAC,
+    NewMAC,
+    Accum,
+    Fluxes,
+    WaterPressure,
+    WaterScratch,
+    Positions,
+    Speeds,
+    Front,
+    WaterOutput,
+    Thickness,
+    FilterTemp,
+    Surface,
+    LiquidFields
+};
+static_assert(int(WaterOutput) == int(Output) && int(WaterPressure) == int(Pressure) &&
+              int(LiquidFields) == int(FireFieldCount));
 struct Fluid {
     Gpu& gpu;
     Image fields[FireFieldCount]{};
@@ -126,10 +165,12 @@ struct Fluid {
     VkPipeline passes[Stages]{};
     int current{};
     bool initialized{};
-    const bool volume, fire;
-    explicit Fluid(Gpu& g, bool is3D, bool combustion = false) : gpu(g), volume(is3D), fire(combustion) {}
+    const bool volume, fire, water;
+    explicit Fluid(Gpu& g, bool is3D, bool combustion = false, bool liquid = false)
+        : gpu(g), volume(is3D), fire(combustion), water(liquid) {}
     void init(const fs::path& path);
     void record(const Params& params, int iterations, bool step, bool reset);
+    void recordWater(int iterations, bool step, bool reset);
     ~Fluid();
 };
 
@@ -139,7 +180,15 @@ struct Combustion {
     int preset{};
     bool pilot{true};
 };
+struct Liquid {
+    float gravity{112}, flip{.96f}, foam{.80f}, absorption{1.f}, smoothing{4.5f}, refraction{1};
+    int preset{};
+};
 struct Controls {
+    Liquid liquid;
+    bool water{}, switchWater{};
+    void setWater(int preset);
+    void waterPanel();
     Params p;
     Combustion burn;
     bool volume{}, fire{}, switchMode{}, switchFire{}, orbit{};
@@ -195,8 +244,14 @@ struct Acceptance {
     void scriptFire(int frame, Controls& c);
     void inspectFire(int frame, Fluid& f);
     fs::path captureFire(int frame) const;
+    bool water{};
+    void scriptWater(int frame, Controls& c);
+    void inspectWater(int frame, Fluid& f);
+    fs::path captureWater(int frame) const;
     double sustained{}, fuelBefore{}, heatBefore{};
     int switches{};
     int frameCount() const { return recording ? (volume ? 600 : 1200) : 1800; }
-    bool fixedStep(int frame) const { return !volume || recording || frame < (fire ? 1100 : 700); }
+    bool fixedStep(int frame) const {
+        return !volume || recording || frame < (water ? 1000 : fire ? 1100 : 700);
+    }
 };

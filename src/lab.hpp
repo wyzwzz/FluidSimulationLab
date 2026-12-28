@@ -9,10 +9,12 @@
 
 namespace fs = std::filesystem;
 constexpr uint32_t N = 1024;
-constexpr int Stages = 9;
+constexpr uint32_t VolumeN = 128;
+enum Stage { Advect, Curl, Force, Diverge, Solve, Project, Transport, Correct, Lighting, Display, Stages };
 using Times = std::array<double, Stages>;
 inline constexpr const char* stageNames[] = {"advect",  "curl",      "force",   "divergence", "pressure",
-                                             "project", "transport", "correct", "display"};
+                                             "project", "transport", "correct", "lighting",   "display"};
+static_assert(std::size(stageNames) == Stages);
 
 void check(VkResult r);
 
@@ -54,13 +56,13 @@ struct Gpu {
     void recreate();
     void releaseSwap();
     uint32_t memoryType(uint32_t mask, VkMemoryPropertyFlags flags) const;
-    VkImageView makeView(VkImage image, VkFormat fmt);
+    VkImageView makeView(VkImage image, VkFormat fmt, bool volume = false);
     bool begin();
     void finish(const fs::path& screenshot = {});
     void stamp(int slot);
     void wait();
-    std::vector<unsigned char> read(VkImage image, VkImageLayout layout, uint32_t w, uint32_t h,
-                                    uint32_t bytes);
+    std::vector<unsigned char> read(VkImage image, VkImageLayout layout, uint32_t w, uint32_t h, uint32_t bytes,
+                                    uint32_t depth = 1);
     ~Gpu();
 };
 
@@ -74,8 +76,10 @@ struct Params {
     float color[3]{.13f, .84f, 1.f};
     float jet{.44f};
     int stroke{}, mode{}, emit{1}, obstacle{1};
+    float yaw{.42f}, pitch{.18f}, distance{1.68f}, extinction{68};
+    float lightAngle{-2.43f}, shadow{1}, exposure{1.25f}, albedo{.92f};
 };
-static_assert(sizeof(Params) == 96);
+static_assert(sizeof(Params) == 128);
 
 enum Field {
     Velocity,
@@ -102,7 +106,8 @@ struct Fluid {
     VkPipeline passes[Stages]{};
     int current{};
     bool initialized{};
-    explicit Fluid(Gpu& g) : gpu(g) {}
+    const bool volume;
+    explicit Fluid(Gpu& g, bool is3D) : gpu(g), volume(is3D) {}
     void init(const fs::path& path);
     void record(const Params& params, int iterations, bool step, bool reset);
     ~Fluid();
@@ -110,6 +115,19 @@ struct Fluid {
 
 struct Controls {
     Params p;
+    bool volume{}, switchMode{}, orbit{};
+    explicit Controls(bool is3D) : volume(is3D) {
+        if (volume) {
+            p.obstacle = 0;
+            p.radius = .10f;
+            p.lift = .86f;
+            p.swirl = 9.5f;
+            p.decay = .64f;
+            p.jet = .36f;
+            p.brush = .055f;
+            iterations = 36;
+        }
+    }
     bool paused{}, single{}, reset{true}, dragging{}, stirring{}, automaticColor{true};
     int iterations{48};
     Vec last{}, offset{};
@@ -117,6 +135,7 @@ struct Controls {
     float side{};
     Times smooth{};
     double renderMs{};
+    void volumeInput(Vec uv, bool inside);
     void input(Vec uv, bool left, bool right, bool pressed, bool inside);
     void draw(const Gpu& gpu, VkDescriptorSet texture);
 };
@@ -138,4 +157,12 @@ struct Acceptance {
     void inspect(int frame, Fluid& fluid);
     void sample(int frame, const Gpu& gpu);
     bool report(const Gpu& gpu);
+    void script3D(int frame, Controls& c);
+    void inspect3D(int frame, Fluid& f);
+    fs::path capture3D(int frame) const;
+    std::vector<unsigned char> frozenDensity, frozenView;
+    bool volume{}, injection{};
+    int switches{};
+    int frameCount() const { return recording ? (volume ? 600 : 1200) : 1800; }
+    bool fixedStep(int frame) const { return !volume || recording || frame < 700; }
 };

@@ -7,8 +7,9 @@ namespace {
 constexpr ImVec4 mint{.34f, .91f, .79f, 1}, dim{.53f, .62f, .70f, 1};
 constexpr ImU32 accent = IM_COL32(88, 232, 201, 255);
 const char* modes[] = {"彩色烟雾", "速度方向", "压力", "投影前散度", "投影后散度", "涡量", "温度"};
-const char* labels[] = {"速度平流", "涡量计算", "浮力与外力", "计算散度", "压力迭代",
-                        "压力投影", "烟雾输运", "校正与注入", "场可视化", "绘制与界面"};
+const char* views[] = {"体积烟雾", "密度积分", "光源透射率", "温度", "三维速度"};
+const char* labels[] = {"速度平流", "涡量计算",   "浮力与外力", "计算散度", "压力迭代",  "压力投影",
+                        "烟雾输运", "校正与注入", "体积光照",   "场可视化", "绘制与界面"};
 void heading(const char* title) {
     ImGui::Spacing();
     ImGui::TextColored(mint, "%s", title);
@@ -85,6 +86,30 @@ void Controls::input(Vec uv, bool left, bool right, bool pressed, bool inside) {
     last = uv;
 }
 
+void Controls::volumeInput(Vec uv, bool inside) {
+    auto& io = ImGui::GetIO();
+    if (ImGui::IsMouseClicked(0))
+        dragging = inside;
+    if (ImGui::IsMouseClicked(1))
+        stirring = inside;
+    dragging &= io.MouseDown[0];
+    stirring &= io.MouseDown[1];
+    if (dragging) {
+        p.yaw -= io.MouseDelta.x * 5.f / side;
+        p.pitch = std::clamp(p.pitch + io.MouseDelta.y * 4.f / side, .015f, 1.48f);
+        orbit = false;
+    }
+    if (orbit)
+        p.yaw += p.dt * .38f;
+    if (inside)
+        p.distance = std::clamp(p.distance * std::exp(-io.MouseWheel * .095f), 1.05f, 3.5f);
+    p.stroke = inside && stirring;
+    p.delta = {io.MouseDelta.x / side, io.MouseDelta.y / side};
+    p.mouse = uv;
+    if (inside && (dragging || stirring))
+        ImGui::SetMouseCursor(ImGuiMouseCursor_ResizeAll);
+}
+
 void Controls::draw(const Gpu& gpu, VkDescriptorSet texture) {
     auto& io = ImGui::GetIO();
     auto size = io.DisplaySize;
@@ -95,6 +120,9 @@ void Controls::draw(const Gpu& gpu, VkDescriptorSet texture) {
     ImVec2 end = {origin.x + side, origin.y + side};
     canvas->AddImage((ImTextureID)texture, origin, end);
     canvas->AddRect(origin, end, IM_COL32(31, 45, 61, 255));
+    const auto viewNames = volume ? views : modes;
+    int viewCount = volume ? IM_ARRAYSIZE(views) : IM_ARRAYSIZE(modes);
+    switchMode = false;
     if (!io.WantTextInput && !ImGui::IsAnyItemActive()) {
         if (ImGui::IsKeyPressed(ImGuiKey_Space, false))
             paused = !paused;
@@ -102,12 +130,17 @@ void Controls::draw(const Gpu& gpu, VkDescriptorSet texture) {
             single = true;
         if (ImGui::IsKeyPressed(ImGuiKey_R, false))
             reset = true;
-        for (int i = 0; i < 7; i++)
+        switchMode = ImGui::IsKeyPressed(ImGuiKey_F2, false);
+        for (int i = 0; i < viewCount; i++)
             if (ImGui::IsKeyPressed(ImGuiKey(ImGuiKey_1 + i), false))
                 p.mode = i;
     }
     ImGui::SetNextWindowPos({size.x - panel, 0});
     ImGui::SetNextWindowSize({panel, size.y});
+    if (volume) {
+        ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(8, 4));
+        ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(7, 3));
+    }
     ImGui::Begin("Fluid Lab", nullptr,
                  ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoResize | ImGuiWindowFlags_NoMove |
                      ImGuiWindowFlags_NoSavedSettings);
@@ -121,7 +154,11 @@ void Controls::draw(const Gpu& gpu, VkDescriptorSet texture) {
     ImGui::TextUnformatted("Fluid Lab");
     ImGui::PopFont();
     ImGui::Unindent(42);
-    ImGui::TextColored(dim, "VULKAN    /    2D MAC    /    1024 x 1024");
+    ImGui::SameLine(210);
+    if (ImGui::Button(volume ? "切至 2D" : "切至 3D", {96, 30}))
+        switchMode = true;
+    ImGui::TextColored(dim, volume ? "VULKAN    /    3D MAC    /    128 x 128 x 128"
+                                   : "VULKAN    /    2D MAC    /    1024 x 1024");
     ImGui::Spacing();
     ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(.095f, .33f, .31f, 1));
     if (ImGui::Button(paused ? "继续" : "暂停", {91, 32}))
@@ -134,7 +171,19 @@ void Controls::draw(const Gpu& gpu, VkDescriptorSet texture) {
     if (ImGui::Button("重置", {90, 32}))
         reset = true;
     ImGui::SetNextItemWidth(-1);
-    ImGui::Combo("##mode", &p.mode, modes, IM_ARRAYSIZE(modes));
+    ImGui::Combo("##mode", &p.mode, viewNames, viewCount);
+    if (volume) {
+        heading("体积渲染");
+        bool shadows = p.shadow > 0;
+        if (ImGui::Checkbox("自阴影", &shadows))
+            p.shadow = shadows ? 1.f : 0.f;
+        ImGui::SameLine(150);
+        ImGui::Checkbox("自动环绕", &orbit);
+        slider("消光系数", p.extinction, 1, 80);
+        slider("反照率", p.albedo, 0, 1);
+        slider("光源方位", p.lightAngle, -3.142f, 3.142f);
+        slider("曝光", p.exposure, .15f, 3);
+    }
     heading("流场参数");
     slider("浮力", p.lift, 0, 1.5f);
     slider("涡量增强", p.swirl, 0, 48);
@@ -153,19 +202,22 @@ void Controls::draw(const Gpu& gpu, VkDescriptorSet texture) {
     if (ImGui::Checkbox("持续喷射", &jets))
         p.emit = jets;
     ImGui::SameLine(150);
-    if (ImGui::Checkbox("圆形障碍物", &block))
+    if (ImGui::Checkbox(volume ? "球形障碍物" : "圆形障碍物", &block))
         p.obstacle = block;
     slider("喷射速度", p.jet, 0, 1.1f);
-    slider("障碍半径", p.radius, .025f, .2f);
+    if (block)
+        slider("障碍半径", p.radius, .025f, .2f);
     p.center.x = std::clamp(p.center.x, p.radius + .003f, .997f - p.radius);
     p.center.y = std::clamp(p.center.y, p.radius + .003f, .997f - p.radius);
     slider("画笔半径", p.brush, .008f, .12f);
-    ImGui::Checkbox("自动换色", &automaticColor);
-    ImGui::SameLine(150);
-    ImGui::TextUnformatted("笔刷颜色");
-    ImGui::SameLine();
-    if (ImGui::ColorEdit3("##ink", p.color, ImGuiColorEditFlags_NoInputs | ImGuiColorEditFlags_NoLabel))
-        automaticColor = false;
+    if (!volume) {
+        ImGui::Checkbox("自动换色", &automaticColor);
+        ImGui::SameLine(150);
+        ImGui::TextUnformatted("笔刷颜色");
+        ImGui::SameLine();
+        if (ImGui::ColorEdit3("##ink", p.color, ImGuiColorEditFlags_NoInputs | ImGuiColorEditFlags_NoLabel))
+            automaticColor = false;
+    }
 
     for (int i = 0; i < Stages; i++)
         smooth[i] += .08 * (gpu.ms[i] - smooth[i]);
@@ -176,15 +228,17 @@ void Controls::draw(const Gpu& gpu, VkDescriptorSet texture) {
     ImGui::SameLine(125);
     ImGui::Text("%.2f ms   /   %.0f FPS", total, io.Framerate);
     ImGui::Separator();
-    ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(8, 3));
+    ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(8, volume ? 1.f : 3.f));
     for (int i = 0; i <= Stages; i++) {
+        if (!volume && i == Lighting)
+            continue;
         double val = i == Stages ? renderMs : smooth[i];
         auto pos = ImGui::GetCursorScreenPos();
         float y = pos.y + 7;
         dl->AddRectFilled({pos.x + 94, y}, {pos.x + 207, y + 5}, IM_COL32(38, 53, 68, 255), 2);
         float length = float(113 * val / std::max(.0001, total));
         dl->AddRectFilled({pos.x + 94, y}, {pos.x + 94 + length, y + 5}, accent, 2);
-        ImGui::TextColored(dim, "%s", labels[i]);
+        ImGui::TextColored(dim, "%s", volume && i == Display ? "光线步进" : labels[i]);
         ImGui::SameLine(244);
         ImGui::Text("%.3f", val);
     }
@@ -192,17 +246,23 @@ void Controls::draw(const Gpu& gpu, VkDescriptorSet texture) {
     ImGui::Spacing();
     ImGui::TextColored(dim, "%s", gpu.props.deviceName);
     ImGui::End();
+    if (volume)
+        ImGui::PopStyleVar(2);
     {
         Vec uv = {(io.MousePos.x - origin.x) / side, (io.MousePos.y - origin.y) / side};
         bool inside = !io.WantCaptureMouse && uv.x >= 0 && uv.x <= 1 && uv.y >= 0 && uv.y <= 1;
-        input(uv, io.MouseDown[0], io.MouseDown[1], ImGui::IsMouseClicked(0) || ImGui::IsMouseClicked(1),
-              inside);
+        if (volume)
+            volumeInput(uv, inside);
+        else
+            input(uv, io.MouseDown[0], io.MouseDown[1], ImGui::IsMouseClicked(0) || ImGui::IsMouseClicked(1),
+                  inside);
         if (inside) {
-            bool over = p.obstacle && std::hypot(uv.x - p.center.x, uv.y - p.center.y) < p.radius;
+            bool over = !volume && p.obstacle && std::hypot(uv.x - p.center.x, uv.y - p.center.y) < p.radius;
             if (over || dragging)
                 ImGui::SetMouseCursor(ImGuiMouseCursor_ResizeAll);
-            else
-                canvas->AddCircle(io.MousePos, side * p.brush, IM_COL32(200, 230, 255, 160));
+            else if (!volume || stirring)
+                canvas->AddCircle(io.MousePos, side * p.brush / (volume ? p.distance * .736f : 1.f),
+                                  IM_COL32(200, 230, 255, 160));
         }
     }
     auto tag = [&](float x, float y, const char* text, ImU32 col) {
@@ -211,10 +271,12 @@ void Controls::draw(const Gpu& gpu, VkDescriptorSet texture) {
                               6);
         canvas->AddText({x, y}, col, text);
     };
-    tag(origin.x + 24, origin.y + 22, modes[p.mode], accent);
+    tag(origin.x + 24, origin.y + 22, viewNames[p.mode], accent);
     char clock[64];
     snprintf(clock, sizeof clock, "%s   /   %07.2f s", paused ? "PAUSED" : "LIVE", p.time);
     tag(end.x - 24 - ImGui::CalcTextSize(clock).x, origin.y + 22, clock, accent);
-    tag(origin.x + 24, end.y - 39, "左键绘制    右键搅动    拖动圆盘    1-7 切换视图",
+    tag(origin.x + 24, end.y - 39,
+        volume ? "左键旋转    滚轮缩放    右键注烟    F2 切至 2D"
+               : "左键绘制    右键搅动    拖动圆盘    1-7 切换视图",
         IM_COL32(199, 216, 232, 255));
 }

@@ -9,6 +9,11 @@ constexpr VkFormat formats[FieldCount] = {VK_FORMAT_R32G32_SFLOAT,       VK_FORM
                                           VK_FORMAT_R32_SFLOAT,          VK_FORMAT_R32_SFLOAT,
                                           VK_FORMAT_R32G32B32A32_SFLOAT, VK_FORMAT_R32G32B32A32_SFLOAT,
                                           VK_FORMAT_R32G32B32A32_SFLOAT, VK_FORMAT_R8G8B8A8_UNORM};
+constexpr VkFormat volumeFormats[FieldCount] = {VK_FORMAT_R32G32B32A32_SFLOAT, VK_FORMAT_R32G32B32A32_SFLOAT,
+                                                VK_FORMAT_R32G32B32A32_SFLOAT, VK_FORMAT_R32_SFLOAT,
+                                                VK_FORMAT_R32_SFLOAT,          VK_FORMAT_R32_SFLOAT,
+                                                VK_FORMAT_R32G32_SFLOAT,       VK_FORMAT_R32G32_SFLOAT,
+                                                VK_FORMAT_R32G32_SFLOAT,       VK_FORMAT_R8G8B8A8_UNORM};
 constexpr Field sampled[] = {Velocity, Dye, Predictor};
 constexpr int bindingCount = FieldCount + int(std::size(sampled));
 void barrier(VkCommandBuffer cmd, VkPipelineStageFlags src, VkPipelineStageFlags dst) {
@@ -49,9 +54,10 @@ void Fluid::init(const fs::path& path) {
     for (int i = 0; i < FieldCount; i++) {
         auto& img = fields[i];
         VkImageCreateInfo info{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
-        info.imageType = VK_IMAGE_TYPE_2D;
-        info.format = formats[i];
-        info.extent = {N, N, 1};
+        bool spatial = volume && i != Output;
+        info.imageType = spatial ? VK_IMAGE_TYPE_3D : VK_IMAGE_TYPE_2D;
+        info.format = volume ? volumeFormats[i] : formats[i];
+        info.extent = spatial ? VkExtent3D{VolumeN, VolumeN, VolumeN} : VkExtent3D{N, N, 1};
         info.mipLevels = info.arrayLayers = 1;
         info.samples = VK_SAMPLE_COUNT_1_BIT;
         info.usage = VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT |
@@ -64,7 +70,7 @@ void Fluid::init(const fs::path& path) {
         alloc.memoryTypeIndex = gpu.memoryType(req.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
         check(vkAllocateMemory(device, &alloc, nullptr, &img.memory));
         check(vkBindImageMemory(device, img.handle, img.memory, 0));
-        img.view = gpu.makeView(img.handle, info.format);
+        img.view = gpu.makeView(img.handle, info.format, spatial);
     }
     VkSamplerCreateInfo si{VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO};
     si.magFilter = si.minFilter = VK_FILTER_LINEAR;
@@ -121,7 +127,9 @@ void Fluid::init(const fs::path& path) {
     li.pPushConstantRanges = &range;
     check(vkCreatePipelineLayout(device, &li, nullptr, &layout));
     for (int i = 0; i < Stages; i++)
-        passes[i] = compile(gpu, layout, path / (std::string(stageNames[i]) + ".spv"));
+        if (volume || i != Lighting)
+            passes[i] =
+                compile(gpu, layout, path / (std::string(volume ? "volume-" : "") + stageNames[i] + ".spv"));
 }
 void Fluid::record(const Params& params, int iterations, bool step, bool reset) {
     auto cmd = gpu.cmd;
@@ -151,16 +159,19 @@ void Fluid::record(const Params& params, int iterations, bool step, bool reset) 
     vkCmdPushConstants(cmd, layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof params, &params);
     // Even Jacobi counts always leave the final solution in Pressure.
     for (int i = 0; i < Stages; i++) {
-        if (step || i == Stages - 1) {
+        if (passes[i] && (step || i >= Lighting)) {
             vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, passes[i]);
-            int count = i == 4 ? 2 * (iterations / 2) : 1;
+            int count = i == Solve ? 2 * (iterations / 2) : 1;
             for (int k = 0; k < count; k++) {
                 vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, layout, 0, 1,
                                         &sets[current][k % 2], 0, nullptr);
-                vkCmdDispatch(cmd, N / 16, N / 16, 1);
-                barrier(cmd, compute, i == Stages - 1 ? VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT : compute);
+                if (volume && i != Display)
+                    vkCmdDispatch(cmd, VolumeN / 8, VolumeN / 8, VolumeN / 4);
+                else
+                    vkCmdDispatch(cmd, N / 16, N / 16, 1);
+                barrier(cmd, compute, i == Display ? VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT : compute);
             }
-            if (i == 7)
+            if (i == Correct)
                 current = 1 - current;
         }
         gpu.stamp(i + 1);

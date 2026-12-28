@@ -1,0 +1,165 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#ifdef PASS_display
+layout(local_size_x=16,local_size_y=16) in;
+#else
+layout(local_size_x=8,local_size_y=8,local_size_z=4) in;
+#endif
+
+// Positive Y points up. Each voxel stores the velocities on its three positive faces.
+layout(binding=0,rgba32f) uniform image3D velocity;
+layout(binding=1,rgba32f) uniform image3D temp;
+layout(binding=2,rgba32f) uniform image3D omega;
+layout(binding=3,r32f) uniform image3D divIn;
+layout(binding=4,r32f) uniform image3D pressure;
+layout(binding=5,r32f) uniform image3D nextPressure;
+layout(binding=6,rg32f) uniform image3D dye;
+layout(binding=7,rg32f) uniform image3D predictor;
+layout(binding=8,rg32f) uniform image3D corrected;
+layout(binding=9,rgba8) uniform image2D outputColor;
+layout(binding=10) uniform sampler3D velocityTex;
+layout(binding=11) uniform sampler3D dyeTex;
+layout(binding=12) uniform sampler3D predictedTex;
+layout(push_constant) uniform Push {
+    vec2 mouse, delta, center, wall;
+    float dt,time,radius,brush;
+    float lift,swirl,decay,wind;
+    vec3 color;
+    float jet;
+    int stroke,mode,emit,obstacle;
+    float yaw,pitch,distance,extinction;
+    float lightAngle,shadow,exposure,albedo;
+} p;
+const ivec3 X=ivec3(1,0,0),Y=ivec3(0,1,0),Z=ivec3(0,0,1);
+const int n=128;
+const float h=1./n;
+const float fovScale=.368;
+const vec3 center=vec3(.5);
+const vec3 ball=vec3(.5,.435,.5);
+
+vec3 uv(ivec3 i){return (vec3(i)+.5)*h;}
+bool outside(ivec3 i){return any(lessThan(i,ivec3(0)))||any(greaterThanEqual(i,ivec3(n)));}
+bool sphere(ivec3 i){
+    vec3 r=uv(i)-ball;
+    return p.obstacle!=0 && dot(r,r)<p.radius*p.radius;
+}
+bool solid(ivec3 i){return outside(i)||sphere(i);}
+vec3 walls(ivec3 i,vec3 v){
+    if(sphere(i))return vec3(0);
+    return vec3(solid(i+X)?0.:v.x,solid(i+Y)?0.:v.y,solid(i+Z)?0.:v.z);
+}
+vec3 provisional(ivec3 i){return outside(i)?vec3(0):imageLoad(temp,i).xyz;}
+vec3 atCenter(ivec3 i){
+    return .5*(provisional(i)+vec3(provisional(i-X).x,provisional(i-Y).y,provisional(i-Z).z));
+}
+vec3 flow(vec3 pos){
+    return vec3(textureLod(velocityTex,pos-.5*h*X,0).x,
+                textureLod(velocityTex,pos-.5*h*Y,0).y,
+                textureLod(velocityTex,pos-.5*h*Z,0).z);
+}
+vec3 trace(vec3 x,float dt){
+    vec3 d=-dt*flow(x-.5*dt*flow(x));
+    if(p.obstacle!=0){
+        vec3 r=x-ball;
+        float b=dot(d,r),c=dot(r,r)-p.radius*p.radius;
+        float disc=b*b-dot(d,d)*c;
+        if(b<0 && disc>0 && c>0)d*=min(1.,c/(-b+sqrt(disc)));
+    }
+    return clamp(x+d,vec3(0),vec3(1));
+}
+float strength(ivec3 i){return outside(i)?0.:imageLoad(omega,i).w;}
+float pr(ivec3 i){return imageLoad(pressure,clamp(i,ivec3(0),ivec3(n-1))).x;}
+mat3 camera(){
+    vec3 back=vec3(sin(p.yaw)*cos(p.pitch),sin(p.pitch),cos(p.yaw)*cos(p.pitch));
+    vec3 right=vec3(cos(p.yaw),0,-sin(p.yaw));
+    return mat3(right,cross(back,right),back);
+}
+vec3 strokePos(vec2 st){
+    return center+camera()*vec3((st-.5)*vec2(2,-2)*p.distance*fovScale,0);
+}
+float brushWeight(vec3 x){
+    vec3 q=x-strokePos(p.mouse);
+    return exp(-dot(q,q)/(p.brush*p.brush));
+}
+float source(vec3 x){
+    vec3 d=(x-vec3(.5,.069,.5))/vec3(.039,.035,.039);
+    return exp(-dot(d,d));
+}
+
+#if defined(PASS_display) || defined(PASS_lighting)
+#include "render.glsl"
+#else
+void main(){
+    ivec3 i=ivec3(gl_GlobalInvocationID);
+    vec3 x=uv(i);
+#ifdef PASS_advect
+    vec3 a=.5*h*X,b=.5*h*Y,c=.5*h*Z;
+    vec3 v=vec3(textureLod(velocityTex,trace(x+a,p.dt)-a,0).x,
+                textureLod(velocityTex,trace(x+b,p.dt)-b,0).y,
+                textureLod(velocityTex,trace(x+c,p.dt)-c,0).z);
+    imageStore(temp,i,vec4(walls(i,v*exp(-.18*p.dt)),0));
+#endif
+#ifdef PASS_curl
+    vec3 dx=atCenter(i+X)-atCenter(i-X);
+    vec3 dy=atCenter(i+Y)-atCenter(i-Y);
+    vec3 dz=atCenter(i+Z)-atCenter(i-Z);
+    vec3 w=.5*vec3(dy.z-dz.y,dz.x-dx.z,dx.y-dy.x);
+    imageStore(omega,i,sphere(i)?vec4(0):vec4(w,length(w)));
+#endif
+#ifdef PASS_force
+    vec3 grad=vec3(strength(i+X)-strength(i-X),strength(i+Y)-strength(i-Y),strength(i+Z)-strength(i-Z));
+    vec3 confine=cross(grad/max(length(grad),1e-6),imageLoad(omega,i).xyz);
+    vec2 s=imageLoad(dye,i).xy;
+    vec3 v=provisional(i)+p.dt*(p.swirl*smoothstep(.001,.06,s.x)*confine+vec3(p.wind,p.lift*s.y-.035*s.x,0));
+    if(p.emit!=0){
+        vec3 jet=p.jet*vec3(.41*sin(3.7*p.time),1.+.21*cos(8.*p.time),.35*cos(4.4*p.time));
+        v=mix(v,jet,1.-exp(-48.*p.dt*source(x)));
+    }
+    if(p.stroke!=0){
+        vec3 drag=(strokePos(p.mouse)-strokePos(p.mouse-p.delta))/p.dt;
+        v=mix(v,clamp(drag,vec3(-1.),vec3(1.))+vec3(0,.12,0),1.-exp(-60.*p.dt*brushWeight(x)));
+    }
+    imageStore(temp,i,vec4(walls(i,clamp(v,vec3(-1.6),vec3(1.6))),0));
+#endif
+#ifdef PASS_divergence
+    vec3 v=provisional(i);
+    float d=v.x-provisional(i-X).x+v.y-provisional(i-Y).y+v.z-provisional(i-Z).z;
+    imageStore(divIn,i,vec4(sphere(i)?0.:d));
+#endif
+#ifdef PASS_pressure
+    // Pressure scaled by dt / dx. Only fluid neighbours enter the Neumann stencil.
+    vec3 m=vec3(!solid(i-X),!solid(i-Y),!solid(i-Z));
+    vec3 a=vec3(!solid(i+X),!solid(i+Y),!solid(i+Z));
+    float sum=dot(m,vec3(pr(i-X),pr(i-Y),pr(i-Z)))+dot(a,vec3(pr(i+X),pr(i+Y),pr(i+Z)));
+    float q=(sum-imageLoad(divIn,i).x)/max(1.,dot(m+a,vec3(1)));
+    imageStore(nextPressure,i,vec4(sphere(i)?0.:mix(pr(i),q,.9)));
+#endif
+#ifdef PASS_project
+    vec3 v=provisional(i)-(vec3(pr(i+X),pr(i+Y),pr(i+Z))-pr(i));
+    imageStore(velocity,i,vec4(walls(i,v),0));
+#endif
+#ifdef PASS_transport
+    vec2 s=textureLod(dyeTex,trace(x,p.dt),0).rg;
+    imageStore(predictor,i,sphere(i)?vec4(0):vec4(s,0,0));
+#endif
+#ifdef PASS_correct
+    vec2 reverseStep=textureLod(predictedTex,trace(x,-p.dt),0).xy;
+    vec2 s=imageLoad(predictor,i).xy+.5*(imageLoad(dye,i).xy-reverseStep);
+    // Limit MacCormack to the eight source texels of the trilinear interpolation.
+    ivec3 j=clamp(ivec3(floor(trace(x,p.dt)*n-.5)),ivec3(0),ivec3(n-2));
+    vec2 lo=vec2(1e6),hi=vec2(0);
+    for(int k=0;k<8;k++){
+        vec2 value=imageLoad(dye,j+ivec3(k&1,(k>>1)&1,k>>2)).xy;
+        lo=min(lo,value);hi=max(hi,value);
+    }
+    s=clamp(s,lo,hi);
+    // A sponge layer absorbs smoke at the lid and side walls.
+    vec2 edge=min(x.xz,1.-x.xz);
+    float sink=1.-smoothstep(.0,.12,min(min(edge.x,edge.y),1.-x.y));
+    s*=exp(-p.dt*(vec2(p.decay,1.2)+sink*9.));
+    if(p.emit!=0)s=mix(s,vec2(.86+.47*sin(9.*p.time),1.1),1.-exp(-35.*p.dt*source(x)));
+    if(p.stroke!=0)s=mix(s,vec2(1.2,1.),1.-exp(-65.*p.dt*brushWeight(x)));
+    imageStore(corrected,i,sphere(i)?vec4(0):vec4(s,0,0));
+#endif
+}
+#endif

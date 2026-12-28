@@ -32,7 +32,7 @@ void Gpu::init(bool validation, bool automated, bool vsync) {
     glfwWindowHint(GLFW_FOCUS_ON_SHOW, !automated);
     if (automated)
         glfwWindowHint(GLFW_VISIBLE, GLFW_FALSE);
-    window = glfwCreateWindow(1240, 900, "Fluid Simulation Lab  /  2D Smoke", nullptr, nullptr);
+    window = glfwCreateWindow(1240, 900, "Fluid Simulation Lab  /  Vulkan", nullptr, nullptr);
     if (!window)
         throw std::runtime_error("Window creation failed");
     glfwSetWindowSizeLimits(window, 810, 560, GLFW_DONT_CARE, GLFW_DONT_CARE);
@@ -185,10 +185,10 @@ uint32_t Gpu::memoryType(uint32_t mask, VkMemoryPropertyFlags flags) const {
             return i;
     throw std::runtime_error("Incompatible Vulkan memory type");
 }
-VkImageView Gpu::makeView(VkImage image, VkFormat fmt) {
+VkImageView Gpu::makeView(VkImage image, VkFormat fmt, bool volume) {
     VkImageViewCreateInfo vi{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
     vi.image = image;
-    vi.viewType = VK_IMAGE_VIEW_TYPE_2D;
+    vi.viewType = volume ? VK_IMAGE_VIEW_TYPE_3D : VK_IMAGE_VIEW_TYPE_2D;
     vi.format = fmt;
     vi.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
     VkImageView view;
@@ -304,8 +304,9 @@ struct Readback {
     VkBuffer buffer{};
     VkDeviceMemory memory{};
     size_t bytes{};
-    void copy(VkImage image, VkImageLayout layout, uint32_t w, uint32_t h, uint32_t stride) {
-        bytes = size_t(w) * h * stride;
+    void copy(VkImage image, VkImageLayout layout, uint32_t w, uint32_t h, uint32_t stride,
+              uint32_t depth = 1) {
+        bytes = size_t(w) * h * depth * stride;
         VkBufferCreateInfo ci{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
         ci.size = bytes;
         ci.usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT;
@@ -321,7 +322,7 @@ struct Readback {
         transition(gpu.cmd, image, layout, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
         VkBufferImageCopy region{};
         region.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
-        region.imageExtent = {w, h, 1};
+        region.imageExtent = {w, h, depth};
         vkCmdCopyImageToBuffer(gpu.cmd, image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, buffer, 1, &region);
         transition(gpu.cmd, image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, layout);
     }
@@ -341,13 +342,13 @@ struct Readback {
     }
 };
 std::vector<unsigned char> Gpu::read(VkImage image, VkImageLayout layout, uint32_t w, uint32_t h,
-                                     uint32_t bytes) {
+                                     uint32_t bytes, uint32_t depth) {
     wait();
     check(vkResetCommandPool(device, pool, 0));
     VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
     check(vkBeginCommandBuffer(cmd, &bi));
     Readback rb{*this};
-    rb.copy(image, layout, w, h, bytes);
+    rb.copy(image, layout, w, h, bytes, depth);
     check(vkEndCommandBuffer(cmd));
     VkSubmitInfo submit{VK_STRUCTURE_TYPE_SUBMIT_INFO};
     submit.commandBufferCount = 1;

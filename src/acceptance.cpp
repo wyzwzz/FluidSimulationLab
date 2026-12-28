@@ -54,6 +54,9 @@ void Acceptance::script(int frame, Controls& c, Gpu& gpu) {
         glfwSetWindowSize(gpu.window, 1120, 780);
 }
 void Acceptance::observe(const Controls& c) {
+    if (volume && !c.volume)
+        return;
+    injection |= c.p.stroke != 0;
     centerX = c.p.center.x;
     dragged |= c.dragging && centerX > .68f;
     stirred |= c.p.stroke == 2 && c.p.delta.y < 0;

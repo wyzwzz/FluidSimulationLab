@@ -37,8 +37,24 @@ void main(){
     }
     float contrast=imageLoad(dye,i).x-nearDepth/6.;
     float density=max(0.,imageLoad(dye,i).x+.8*contrast);
+#ifdef FIRE
+    // Coarse incident firelight from nearby burning cells and the source region.
+    float glow=imageLoad(dye,i).w*.1;
+    for(int k=0;k<3;k++){
+        vec3 d=vec3(0);d[k]=.058;
+        glow+=.095*(textureLod(dyeTex,x+d,0).w+textureLod(dyeTex,x-d,0).w);
+        glow+=.045*(textureLod(dyeTex,x+2.*d,0).w+textureLod(dyeTex,x-2.*d,0).w);
+    }
+    vec3 r=x-burner();
+    float power=textureLod(dyeTex,burner(),0).w;
+    glow+=power*.004/(.015+dot(r,r));
+    imageStore(predictor,i,vec4(key,density,glow,power));
+#else
     imageStore(predictor,i,vec4(key,density,0,0));
+#endif
 }
+#elif defined(FIRE)
+#include "fire_render.glsl"
 #else
 float ring(float r,float radius,float width){
     return 1.-smoothstep(width,width+.0015,abs(r-radius));

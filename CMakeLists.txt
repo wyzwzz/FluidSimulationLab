@@ -50,8 +50,18 @@ foreach(pass IN LISTS passes ITEMS lighting)
         DEPENDS shaders/volume.comp shaders/render.glsl VERBATIM)
     list(APPEND outputs "${out}")
 endforeach()
+foreach(pass IN LISTS passes ITEMS react lighting bloom composite)
+    set(out "${CMAKE_BINARY_DIR}/shaders/fire-${pass}.spv")
+    add_custom_command(OUTPUT "${out}"
+        COMMAND ${CMAKE_COMMAND} -E make_directory "${CMAKE_BINARY_DIR}/shaders"
+        COMMAND Vulkan::glslc --target-env=vulkan1.3 -O -DFIRE -DPASS_${pass}
+                "${CMAKE_CURRENT_SOURCE_DIR}/shaders/volume.comp" -o "${out}"
+        DEPENDS shaders/volume.comp shaders/render.glsl shaders/combustion.glsl shaders/fire_render.glsl
+        VERBATIM)
+    list(APPEND outputs "${out}")
+endforeach()
 add_custom_target(shaders DEPENDS ${outputs})
-add_executable(FluidLab src/main.cpp src/gpu.cpp src/fluid.cpp src/ui.cpp src/acceptance.cpp src/volume_acceptance.cpp)
+add_executable(FluidLab src/main.cpp src/gpu.cpp src/fluid.cpp src/ui.cpp src/acceptance.cpp src/volume_acceptance.cpp src/fire_acceptance.cpp)
 add_dependencies(FluidLab shaders)
 target_compile_features(FluidLab PRIVATE cxx_std_20)
 target_link_libraries(FluidLab PRIVATE ui)

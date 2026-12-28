@@ -1,6 +1,6 @@
 # Fluid Simulation Lab
 
-用 C++20 和 Vulkan 1.3 编写的实时烟雾实验室。默认启动 **128³ 三维烟雾**，包含体积光照、自阴影、可选球形障碍物和逐阶段 GPU 计时。按 F2 或点击右上角按钮切换到 1024² 二维彩烟。两套模拟独立保存状态，切换后仅当前模式推进。
+用 C++20 和 Vulkan 1.3 编写的实时流体实验室。默认启动 **128³ 火焰与燃烧**，提供篝火、喷火器和蜡烛预设。按 F3 在火焰与三维烟雾之间切换，按 F2 在当前三维模式与二维彩烟之间切换。三个模式分别保存模拟场和参数，仅当前模式推进。
 
 ## 在 Windows 上运行
 
@@ -13,7 +13,23 @@
 
 第一次配置会从 GitHub 获取 GLFW 3.4 和 Dear ImGui 1.91.9b。离线时可将相同的官方源码压缩包放在 `build/glfw.zip` 与 `build/imgui.zip`，CMake 会核对 SHA-256。运行时保留 exe 同级的 `shaders/` 目录。默认优先使用 Immediate 呈现模式，启动参数 `--vsync` 可改为 FIFO。
 
-## 三维烟雾（默认或 `--3d`）
+## 火焰与燃烧（默认或 `--fire`）
+
+启动后等待篝火稳定，按 I 关掉引火，观察燃料床利用余热维持燃烧。按 F 断供后，剩余燃料会继续燃烧一段时间，随后只留下余烟。等 3 秒再按 F 恢复供料，按 2 可以看到积聚的冷燃料。按 I 重新引火，按 1 返回火焰画面。
+
+| 操作 | 效果 |
+| --- | --- |
+| 篝火 / 喷火器 / 蜡烛 | 加载对应的燃料源、喷射方向和反应参数，切换预设时清空场 |
+| F / I | 开关持续供料 / 开关供料处的引火热源 |
+| 左键拖动 / 滚轮 | 旋转 / 缩放相机 |
+| 右键拖动 | 在相机中心平面局部添加燃料、火种和动量，独立于连续供料 |
+| 空格 / N / R | 暂停或继续 / 单步 1⁄60 秒 / 清空所有场与燃料床余热 |
+| 1 / 2 / 3 | 火焰与烟雾 / 燃料浓度 / 温度 |
+| 4 / 5 / 6 | 燃烧速率 / 烟尘密度 / 自发光 |
+
+反应参数使用归一化单位。提高点火阈值会让燃料更难点燃，阈值高于引火源所能提供的温度时，冷态燃料可以保持不燃。增大产烟系数会增加单位燃料产生的烟尘。展开“流场与交互”可调节浮力、涡量、风、喷射速度、画笔和烟雾耗散。
+
+## 三维烟雾（`--3d`）
 
 让烟柱上升几秒后按空格暂停。左键拖动转到侧面，再改变光源方位，开关自阴影，观察同一团烟的迎光面与背光面。关闭暂停后勾选球形障碍物，观察喷流绕开球体的过程。
 
@@ -45,27 +61,29 @@
 
 - [Vulkan 与窗口](src/gpu.cpp) 管理动态渲染、交换链、同步、时间戳和按需读回。
 - [流体调度](src/fluid.cpp) 管理存储图像和描述符。每帧依次平流速度、计算旋度、施加外力、求散度、解压力、投影、输运和校正烟雾、生成可视化图像。
+- [燃烧反应](shaders/combustion.glsl) 将烟尘、余热、未燃燃料和燃烧速率存入四通道浮点场，另存固定燃料床的余热。[火焰渲染](shaders/fire_render.glsl) 将自发光、烟尘消光和近似火光照明积分到 HDR 图，提取辉光并做色调映射。燃烧模式按需分配约 236.5 MiB 图像有效载荷。
 - [三维模拟](shaders/volume.comp) 在单位立方体上求解，Y 轴向上，速度按三个正向面存储。密度和温度共用双通道浮点纹理。压力采用六邻域加权 Jacobi，默认 36 次迭代。
 - [体积渲染](shaders/render.glsl) 先沿光源方向计算三维透射率，再从相机逐像素进行光线步进，累计单次散射与消光。照明阶段复用完成 MacCormack 校正后的预测纹理。三维场及 1024² 输出图的有效载荷约 172 MiB，另计二维资源、驱动分配和界面。
 - [二维计算着色器](shaders/fluid.comp) 由 glslc 按 PASS 宏编译为九个 SPIR-V 模块。速度使用二阶回溯，烟雾与温度使用带局部极值限制的 MacCormack 校正。加权 Jacobi 默认每步 48 次迭代，复用上一步压力。圆盘通过面速度边界和圆形回溯裁剪参与运动。
 - [界面](src/ui.cpp) 提供浮力、涡量增强、风、耗散、压力迭代和交互参数。
-- [二维验收](src/acceptance.cpp) 和 [三维验收](src/volume_acceptance.cpp) 通过 ImGui 事件队列模拟键鼠，直接读取 GPU 场检查数值。
+- [二维验收](src/acceptance.cpp)、[三维验收](src/volume_acceptance.cpp) 和 [燃烧验收](src/fire_acceptance.cpp) 通过 ImGui 事件队列模拟键鼠，直接读取 GPU 场检查数值。
 
 交互运行使用有上限的实际帧间隔。二维验收和录制固定每步 1⁄120 秒。二维网格描述单位正方形，行号向下增加。速度图像存储每格右面和下面的法向速度，左边界与上边界为零。压力和散度采用吸收网格间距等因子的离散量，适合图形实验。十张场图的有效载荷约 84 MiB，另有驱动分配、字体、交换链等开销。
 
 ## 复现实机验收
 
 ```powershell
-.\build\FluidLab.exe --3d --validate --accept artifacts/m4-validation
-.\build\FluidLab.exe --3d --accept artifacts/m4-release
-.\build\FluidLab.exe --2d --validate --accept artifacts/m4-planar
+.\build\FluidLab.exe --fire --validate --accept artifacts/m5-validation
+.\build\FluidLab.exe --fire --accept artifacts/m5-release
+.\build\FluidLab.exe --3d --validate --accept artifacts/m5-smoke
+.\build\FluidLab.exe --2d --validate --accept artifacts/m5-planar
 ```
 
-每条命令在隐藏的 GLFW 窗口中提交 1,800 帧，输出 PPM 截图和逐帧 timings.csv。验证需要 SDK 中的 Khronos 验证层。检查失败会返回非零退出码。性能另按采样结果评估。三维前 700 帧包含固定步长和模式切换测试，后 1,100 帧使用实际帧间隔。详见 [M3–M4 实机验收](docs/M3-M4.md) 和 [M0–M2 实机验收](docs/M0-M2.md)。
+每条命令在隐藏的 GLFW 窗口中提交 1,800 帧，输出 PPM 截图和逐帧 timings.csv。验证需要 SDK 中的 Khronos 验证层。检查失败会返回非零退出码。性能另按采样结果评估。火焰前 1,100 帧、三维烟雾前 700 帧包含固定步长和模式切换测试，后续使用实际帧间隔。详见 [M5 实机验收](docs/M5.md)、 [M3–M4 实机验收](docs/M3-M4.md) 和 [M0–M2 实机验收](docs/M0-M2.md)。
 
-以下命令录制 10 秒三维模拟，每两步采集一帧。添加 `--2d` 可改录二维模拟。300 张临时 PPM 约占 1 GB，FFmpeg 仅用于编码回放。
+以下命令录制 10 秒燃烧演示，每两步采集一帧。将 `--fire` 替换为 `--3d` 或 `--2d` 可录制烟雾。300 张临时 PPM 约占 1 GB，FFmpeg 仅用于编码回放。
 
 ```powershell
-.\build\FluidLab.exe --record build/capture
+.\build\FluidLab.exe --fire --record build/capture
 ffmpeg -framerate 30 -i "build/capture/take-%d.ppm" -c:v libx264 -crf 16 -pix_fmt yuv420p build/FluidLab.mp4
 ```

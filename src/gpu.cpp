@@ -85,7 +85,7 @@ void Gpu::init(bool validation, bool automated, bool vsync) {
         vkGetPhysicalDeviceFeatures2(d, &base);
         if (pr.apiVersion < VK_API_VERSION_1_3 || !support.dynamicRendering || !support.maintenance4 ||
             !base.features.shaderStorageImageExtendedFormats ||
-            pr.limits.maxPerStageDescriptorStorageImages < FieldCount)
+            pr.limits.maxPerStageDescriptorStorageImages < FireFieldCount)
             continue;
         vkGetPhysicalDeviceQueueFamilyProperties(d, &n, nullptr);
         std::vector<VkQueueFamilyProperties> q(n);

@@ -1,6 +1,6 @@
 #version 460
 #extension GL_GOOGLE_include_directive : require
-#ifdef PASS_display
+#if defined(PASS_display) || defined(PASS_bloom) || defined(PASS_composite)
 layout(local_size_x=16,local_size_y=16) in;
 #else
 layout(local_size_x=8,local_size_y=8,local_size_z=4) in;
@@ -13,18 +13,33 @@ layout(binding=2,rgba32f) uniform image3D omega;
 layout(binding=3,r32f) uniform image3D divIn;
 layout(binding=4,r32f) uniform image3D pressure;
 layout(binding=5,r32f) uniform image3D nextPressure;
+#ifdef FIRE
+layout(binding=6,rgba32f) uniform image3D dye;
+layout(binding=7,rgba32f) uniform image3D predictor;
+layout(binding=8,rgba32f) uniform image3D corrected;
+#else
 layout(binding=6,rg32f) uniform image3D dye;
 layout(binding=7,rg32f) uniform image3D predictor;
 layout(binding=8,rg32f) uniform image3D corrected;
+#endif
 layout(binding=9,rgba8) uniform image2D outputColor;
 layout(binding=10) uniform sampler3D velocityTex;
 layout(binding=11) uniform sampler3D dyeTex;
 layout(binding=12) uniform sampler3D predictedTex;
 layout(push_constant) uniform Push {
-    vec2 mouse, delta, center, wall;
+    vec2 mouse, delta;
+#ifdef FIRE
+    float rate, ignition, heatRelease, soot;
+#else
+    vec2 center, wall;
+#endif
     float dt,time,radius,brush;
     float lift,swirl,decay,wind;
+#ifdef FIRE
+    float supply, cooling, bloom;
+#else
     vec3 color;
+#endif
     float jet;
     int stroke,mode,emit,obstacle;
     float yaw,pitch,distance,extinction;
@@ -86,7 +101,10 @@ float source(vec3 x){
     return exp(-dot(d,d));
 }
 
-#if defined(PASS_display) || defined(PASS_lighting)
+#ifdef FIRE
+#include "combustion.glsl"
+#endif
+#if defined(PASS_display) || defined(PASS_lighting) || defined(PASS_bloom) || defined(PASS_composite)
 #include "render.glsl"
 #else
 void main(){
@@ -109,12 +127,16 @@ void main(){
 #ifdef PASS_force
     vec3 grad=vec3(strength(i+X)-strength(i-X),strength(i+Y)-strength(i-Y),strength(i+Z)-strength(i-Z));
     vec3 confine=cross(grad/max(length(grad),1e-6),imageLoad(omega,i).xyz);
+#ifdef FIRE
+    vec3 v=fireVelocity(i,x,confine);
+#else
     vec2 s=imageLoad(dye,i).xy;
     vec3 v=provisional(i)+p.dt*(p.swirl*smoothstep(.001,.06,s.x)*confine+vec3(p.wind,p.lift*s.y-.035*s.x,0));
     if(p.emit!=0){
         vec3 jet=p.jet*vec3(.41*sin(3.7*p.time),1.+.21*cos(8.*p.time),.35*cos(4.4*p.time));
         v=mix(v,jet,1.-exp(-48.*p.dt*source(x)));
     }
+#endif
     if(p.stroke!=0){
         vec3 drag=(strokePos(p.mouse)-strokePos(p.mouse-p.delta))/p.dt;
         v=mix(v,clamp(drag,vec3(-1.),vec3(1.))+vec3(0,.12,0),1.-exp(-60.*p.dt*brushWeight(x)));
@@ -139,27 +161,34 @@ void main(){
     imageStore(velocity,i,vec4(walls(i,v),0));
 #endif
 #ifdef PASS_transport
-    vec2 s=textureLod(dyeTex,trace(x,p.dt),0).rg;
-    imageStore(predictor,i,sphere(i)?vec4(0):vec4(s,0,0));
+    vec4 s=textureLod(dyeTex,trace(x,p.dt),0);
+    imageStore(predictor,i,sphere(i)?vec4(0):s);
 #endif
 #ifdef PASS_correct
-    vec2 reverseStep=textureLod(predictedTex,trace(x,-p.dt),0).xy;
-    vec2 s=imageLoad(predictor,i).xy+.5*(imageLoad(dye,i).xy-reverseStep);
+    vec3 reverseStep=textureLod(predictedTex,trace(x,-p.dt),0).xyz;
+    vec3 s=imageLoad(predictor,i).xyz+.5*(imageLoad(dye,i).xyz-reverseStep);
     // Limit MacCormack to the eight source texels of the trilinear interpolation.
     ivec3 j=clamp(ivec3(floor(trace(x,p.dt)*n-.5)),ivec3(0),ivec3(n-2));
-    vec2 lo=vec2(1e6),hi=vec2(0);
+    vec3 lo=vec3(1e6),hi=vec3(0);
     for(int k=0;k<8;k++){
-        vec2 value=imageLoad(dye,j+ivec3(k&1,(k>>1)&1,k>>2)).xy;
+        vec3 value=imageLoad(dye,j+ivec3(k&1,(k>>1)&1,k>>2)).xyz;
         lo=min(lo,value);hi=max(hi,value);
     }
     s=clamp(s,lo,hi);
-    // A sponge layer absorbs smoke at the lid and side walls.
     vec2 edge=min(x.xz,1.-x.xz);
     float sink=1.-smoothstep(.0,.12,min(min(edge.x,edge.y),1.-x.y));
-    s*=exp(-p.dt*(vec2(p.decay,1.2)+sink*9.));
-    if(p.emit!=0)s=mix(s,vec2(.86+.47*sin(9.*p.time),1.1),1.-exp(-35.*p.dt*source(x)));
-    if(p.stroke!=0)s=mix(s,vec2(1.2,1.),1.-exp(-65.*p.dt*brushWeight(x)));
-    imageStore(corrected,i,sphere(i)?vec4(0):vec4(s,0,0));
+#ifdef FIRE
+    s*=exp(-p.dt*(vec3(p.decay,p.cooling,.48)+sink*9.));
+    imageStore(corrected,i,sphere(i)?vec4(0):vec4(s,0));
+#else
+    s.xy*=exp(-p.dt*(vec2(p.decay,1.2)+sink*9.));
+    if(p.emit!=0)s.xy=mix(s.xy,vec2(.86+.47*sin(9.*p.time),1.1),1.-exp(-35.*p.dt*source(x)));
+    if(p.stroke!=0)s.xy=mix(s.xy,vec2(1.2,1.),1.-exp(-65.*p.dt*brushWeight(x)));
+    imageStore(corrected,i,sphere(i)?vec4(0):vec4(s.xy,0,0));
+#endif
+#endif
+#ifdef PASS_react
+    imageStore(corrected,i,sphere(i)?vec4(0):react(i,x));
 #endif
 }
 #endif

@@ -15,7 +15,10 @@ constexpr VkFormat volumeFormats[FieldCount] = {VK_FORMAT_R32G32B32A32_SFLOAT, V
                                                 VK_FORMAT_R32G32_SFLOAT,       VK_FORMAT_R32G32_SFLOAT,
                                                 VK_FORMAT_R32G32_SFLOAT,       VK_FORMAT_R8G8B8A8_UNORM};
 constexpr Field sampled[] = {Velocity, Dye, Predictor};
-constexpr int bindingCount = FieldCount + int(std::size(sampled));
+constexpr int baseBindings = FieldCount + int(std::size(sampled));
+constexpr Field fireImages[] = {Hdr, Glow, Hdr, Glow,
+                                Hearth}; // HDR + glow storage/samplers and stationary heat
+constexpr int maxBindings = baseBindings + int(std::size(fireImages));
 void barrier(VkCommandBuffer cmd, VkPipelineStageFlags src, VkPipelineStageFlags dst) {
     VkMemoryBarrier b{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
     b.srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT;
@@ -51,13 +54,21 @@ VkPipeline compile(Gpu& gpu, VkPipelineLayout layout, const fs::path& file) {
 } // namespace
 void Fluid::init(const fs::path& path) {
     auto device = gpu.device;
-    for (int i = 0; i < FieldCount; i++) {
+    const int imageCount = fire ? FireFieldCount : FieldCount;
+    const int bindingCount = fire ? maxBindings : baseBindings;
+    for (int i = 0; i < imageCount; i++) {
         auto& img = fields[i];
         VkImageCreateInfo info{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
-        bool spatial = volume && i != Output;
+        bool spatial = volume && (i < Output || i == Hearth);
         info.imageType = spatial ? VK_IMAGE_TYPE_3D : VK_IMAGE_TYPE_2D;
-        info.format = volume ? volumeFormats[i] : formats[i];
+        info.format = i >= Hdr ? VK_FORMAT_R16G16B16A16_SFLOAT : volume ? volumeFormats[i] : formats[i];
+        if (i == Hearth)
+            info.format = VK_FORMAT_R32_SFLOAT;
+        if (fire && i >= Dye && i <= Corrected)
+            info.format = VK_FORMAT_R32G32B32A32_SFLOAT;
         info.extent = spatial ? VkExtent3D{VolumeN, VolumeN, VolumeN} : VkExtent3D{N, N, 1};
+        if (i == Glow)
+            info.extent = {N / 4, N / 4, 1};
         info.mipLevels = info.arrayLayers = 1;
         info.samples = VK_SAMPLE_COUNT_1_BIT;
         info.usage = VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT |
@@ -77,18 +88,20 @@ void Fluid::init(const fs::path& path) {
     si.addressModeU = si.addressModeV = si.addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
     check(vkCreateSampler(device, &si, nullptr, &sampler));
     texture = ImGui_ImplVulkan_AddTexture(sampler, fields[Output].view, VK_IMAGE_LAYOUT_GENERAL);
-    VkDescriptorSetLayoutBinding b[bindingCount]{};
-    for (uint32_t i = 0; i < bindingCount; i++)
+    VkDescriptorSetLayoutBinding b[maxBindings]{};
+    for (uint32_t i = 0; i < uint32_t(bindingCount); i++)
         b[i] = {i,
-                i < FieldCount ? VK_DESCRIPTOR_TYPE_STORAGE_IMAGE : VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+                (i < FieldCount || i == baseBindings + 4 || (i >= baseBindings && i < baseBindings + 2))
+                    ? VK_DESCRIPTOR_TYPE_STORAGE_IMAGE
+                    : VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
                 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
     VkDescriptorSetLayoutCreateInfo bi{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
     bi.bindingCount = bindingCount;
     bi.pBindings = b;
     check(vkCreateDescriptorSetLayout(device, &bi, nullptr, &bindings));
     VkDescriptorPoolSize counts[] = {
-        {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 4 * FieldCount},
-        {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 4 * uint32_t(std::size(sampled))}};
+        {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 4u * uint32_t(imageCount)},
+        {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 4u * uint32_t(bindingCount - imageCount)}};
     VkDescriptorPoolCreateInfo pi{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
     pi.maxSets = 4;
     pi.poolSizeCount = 2;
@@ -104,7 +117,9 @@ void Fluid::init(const fs::path& path) {
             auto& set = sets[d][p];
             check(vkAllocateDescriptorSets(device, &ai, &set));
             for (int i = 0; i < bindingCount; i++) {
-                int f = i < FieldCount ? i : int(sampled[i - FieldCount]);
+                int f = i >= baseBindings ? int(fireImages[i - baseBindings])
+                        : i < FieldCount  ? i
+                                          : int(sampled[i - FieldCount]);
                 if (p && (f == Pressure || f == Scratch))
                     f = Pressure + Scratch - f;
                 if (d && (f == Dye || f == Corrected))
@@ -126,10 +141,14 @@ void Fluid::init(const fs::path& path) {
     li.pushConstantRangeCount = 1;
     li.pPushConstantRanges = &range;
     check(vkCreatePipelineLayout(device, &li, nullptr, &layout));
-    for (int i = 0; i < Stages; i++)
-        if (volume || i != Lighting)
-            passes[i] =
-                compile(gpu, layout, path / (std::string(volume ? "volume-" : "") + stageNames[i] + ".spv"));
+    for (int i = 0; i < Stages; i++) {
+        if (!fire && (i == React || i == Bloom || i == Composite))
+            continue;
+        if (!volume && i == Lighting)
+            continue;
+        auto prefix = fire ? "fire-" : volume ? "volume-" : "";
+        passes[i] = compile(gpu, layout, path / (std::string(prefix) + stageNames[i] + ".spv"));
+    }
 }
 void Fluid::record(const Params& params, int iterations, bool step, bool reset) {
     auto cmd = gpu.cmd;
@@ -140,6 +159,8 @@ void Fluid::record(const Params& params, int iterations, bool step, bool reset) 
         VkImageSubresourceRange range{VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
         VkClearColorValue zero{};
         for (auto& field : fields) {
+            if (!field.handle)
+                continue;
             VkImageMemoryBarrier b{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
             b.image = field.handle;
             b.subresourceRange = range;
@@ -165,13 +186,16 @@ void Fluid::record(const Params& params, int iterations, bool step, bool reset) 
             for (int k = 0; k < count; k++) {
                 vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, layout, 0, 1,
                                         &sets[current][k % 2], 0, nullptr);
-                if (volume && i != Display)
+                if (volume && i < Display)
                     vkCmdDispatch(cmd, VolumeN / 8, VolumeN / 8, VolumeN / 4);
+                else if (i == Bloom)
+                    vkCmdDispatch(cmd, N / 64, N / 64, 1);
                 else
                     vkCmdDispatch(cmd, N / 16, N / 16, 1);
-                barrier(cmd, compute, i == Display ? VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT : compute);
+                barrier(cmd, compute,
+                        i == (fire ? Composite : Display) ? VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT : compute);
             }
-            if (i == Correct)
+            if (i == Correct || i == React)
                 current = 1 - current;
         }
         gpu.stamp(i + 1);

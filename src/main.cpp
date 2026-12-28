@@ -3,13 +3,14 @@
 #include <iostream>
 
 int main(int argc, char** argv) try {
-    bool validation = false, vsync = false, volume = true;
+    bool validation = false, vsync = false, volume = true, fire = true;
     Acceptance test;
     for (int i = 1; i < argc; i++) {
         std::string arg = argv[i];
-        if (arg == "--2d" || arg == "--3d")
-            volume = arg == "--3d";
-        else if (arg == "--validate")
+        if (arg == "--2d" || arg == "--3d" || arg == "--fire") {
+            volume = arg != "--2d";
+            fire = arg == "--fire";
+        } else if (arg == "--validate")
             validation = true;
         else if (arg == "--vsync")
             vsync = true;
@@ -17,23 +18,26 @@ int main(int argc, char** argv) try {
             test.recording = arg == "--record";
             test.folder = argv[++i];
         } else
-            throw std::runtime_error("Usage: FluidLab [--2d | --3d] [--validate] [--vsync] [--accept directory "
-                                     "| --record directory]");
+            throw std::runtime_error(
+                "Usage: FluidLab [--2d | --3d | --fire] [--validate] [--vsync] [--accept directory "
+                "| --record directory]");
     }
     bool automated = !test.folder.empty();
     if (automated)
         fs::create_directories(test.folder);
     test.volume = volume;
+    test.fire = fire;
     Gpu gpu;
     gpu.init(validation, automated, vsync);
     {
-        Fluid planar(gpu, false), spatial(gpu, true);
-        Controls controls2D(false), controls3D(true);
+        Fluid planar(gpu, false), spatial(gpu, true), flames(gpu, true, true);
+        Controls controls2D(false), controls3D(true), fireControls(true);
+        fireControls.setPreset(0);
         const auto shaders = fs::absolute(argv[0]).parent_path() / "shaders";
         int frame = 0;
         while (!glfwWindowShouldClose(gpu.window)) {
-            Fluid& fluid = volume ? spatial : planar;
-            Controls& c = volume ? controls3D : controls2D;
+            Fluid& fluid = !volume ? planar : fire ? flames : spatial;
+            Controls& c = !volume ? controls2D : fire ? fireControls : controls3D;
             if (!fluid.texture)
                 fluid.init(shaders);
             glfwPollEvents();
@@ -44,7 +48,9 @@ int main(int argc, char** argv) try {
 
             if (automated) {
                 test.sample(frame, gpu);
-                if (test.volume)
+                if (test.fire)
+                    test.scriptFire(frame, c);
+                else if (test.volume)
                     test.script3D(frame, c);
                 else
                     test.script(frame, c, gpu);
@@ -64,18 +70,27 @@ int main(int argc, char** argv) try {
                 c.p.dt = fixedStep;
             }
             bool step = (!c.paused || c.single) && !c.reset;
-            fluid.record(c.p, c.iterations, step, c.reset);
+            fluid.record(c.push(), c.iterations, step, c.reset);
             if (step)
                 c.p.time += c.p.dt;
             c.single = c.reset = false;
-            gpu.finish(automated ? (test.volume ? test.capture3D(frame) : test.capture(frame)) : fs::path{});
-            if (c.switchMode) {
+            gpu.finish(automated ? (test.fire     ? test.captureFire(frame)
+                                    : test.volume ? test.capture3D(frame)
+                                                  : test.capture(frame))
+                                 : fs::path{});
+            if (c.switchFire) {
+                fire = !(volume && fire);
+                volume = true;
+                ++test.switches;
+            } else if (c.switchMode) {
                 volume = !volume;
                 ++test.switches;
             }
             if (automated) {
                 if (!test.recording) {
-                    if (test.volume)
+                    if (test.fire)
+                        test.inspectFire(frame, fluid);
+                    else if (test.volume)
                         test.inspect3D(frame, fluid);
                     else
                         test.inspect(frame, fluid);

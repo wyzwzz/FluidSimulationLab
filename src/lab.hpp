@@ -10,10 +10,26 @@
 namespace fs = std::filesystem;
 constexpr uint32_t N = 1024;
 constexpr uint32_t VolumeN = 128;
-enum Stage { Advect, Curl, Force, Diverge, Solve, Project, Transport, Correct, Lighting, Display, Stages };
+enum Stage {
+    Advect,
+    Curl,
+    Force,
+    Diverge,
+    Solve,
+    Project,
+    Transport,
+    Correct,
+    React,
+    Lighting,
+    Display,
+    Bloom,
+    Composite,
+    Stages
+};
 using Times = std::array<double, Stages>;
-inline constexpr const char* stageNames[] = {"advect",  "curl",      "force",   "divergence", "pressure",
-                                             "project", "transport", "correct", "lighting",   "display"};
+inline constexpr const char* stageNames[] = {"advect",  "curl",      "force",    "divergence", "pressure",
+                                             "project", "transport", "correct",  "react",      "lighting",
+                                             "display", "bloom",     "composite"};
 static_assert(std::size(stageNames) == Stages);
 
 void check(VkResult r);
@@ -92,11 +108,15 @@ enum Field {
     Predictor,
     Corrected,
     Output,
-    FieldCount
+    FieldCount,
+    Hdr = FieldCount,
+    Glow,
+    Hearth,
+    FireFieldCount
 };
 struct Fluid {
     Gpu& gpu;
-    Image fields[FieldCount]{};
+    Image fields[FireFieldCount]{};
     VkSampler sampler{};
     VkDescriptorSetLayout bindings{};
     VkDescriptorPool pool{};
@@ -106,16 +126,26 @@ struct Fluid {
     VkPipeline passes[Stages]{};
     int current{};
     bool initialized{};
-    const bool volume;
-    explicit Fluid(Gpu& g, bool is3D) : gpu(g), volume(is3D) {}
+    const bool volume, fire;
+    explicit Fluid(Gpu& g, bool is3D, bool combustion = false) : gpu(g), volume(is3D), fire(combustion) {}
     void init(const fs::path& path);
     void record(const Params& params, int iterations, bool step, bool reset);
     ~Fluid();
 };
 
+struct Combustion {
+    float rate{3.9f}, ignition{.30f}, heat{2.45f}, soot{.13f};
+    float supply{1.f}, cooling{2.05f}, bloom{.18f};
+    int preset{};
+    bool pilot{true};
+};
 struct Controls {
     Params p;
-    bool volume{}, switchMode{}, orbit{};
+    Combustion burn;
+    bool volume{}, fire{}, switchMode{}, switchFire{}, orbit{};
+    void setPreset(int preset);
+    Params push() const;
+    void firePanel();
     explicit Controls(bool is3D) : volume(is3D) {
         if (volume) {
             p.obstacle = 0;
@@ -161,8 +191,12 @@ struct Acceptance {
     void inspect3D(int frame, Fluid& f);
     fs::path capture3D(int frame) const;
     std::vector<unsigned char> frozenDensity, frozenView;
-    bool volume{}, injection{};
+    bool volume{}, injection{}, fire{};
+    void scriptFire(int frame, Controls& c);
+    void inspectFire(int frame, Fluid& f);
+    fs::path captureFire(int frame) const;
+    double sustained{}, fuelBefore{}, heatBefore{};
     int switches{};
     int frameCount() const { return recording ? (volume ? 600 : 1200) : 1800; }
-    bool fixedStep(int frame) const { return !volume || recording || frame < 700; }
+    bool fixedStep(int frame) const { return !volume || recording || frame < (fire ? 1100 : 700); }
 };

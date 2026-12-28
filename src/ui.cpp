@@ -8,8 +8,10 @@ constexpr ImVec4 mint{.34f, .91f, .79f, 1}, dim{.53f, .62f, .70f, 1};
 constexpr ImU32 accent = IM_COL32(88, 232, 201, 255);
 const char* modes[] = {"彩色烟雾", "速度方向", "压力", "投影前散度", "投影后散度", "涡量", "温度"};
 const char* views[] = {"体积烟雾", "密度积分", "光源透射率", "温度", "三维速度"};
-const char* labels[] = {"速度平流", "涡量计算",   "浮力与外力", "计算散度", "压力迭代",  "压力投影",
-                        "烟雾输运", "校正与注入", "体积光照",   "场可视化", "绘制与界面"};
+const char* fireViews[] = {"火焰与烟雾", "燃料浓度", "温度场", "燃烧速率", "烟尘密度", "自发光"};
+const char* scenarios[] = {"篝火", "喷火器", "蜡烛"};
+const char* labels[] = {"速度平流", "涡量计算", "浮力与外力", "计算散度", "压力迭代", "压力投影", "物质输运",
+                        "平流校正", "燃烧反应", "体积光照",   "场可视化", "辉光提取", "色调映射", "绘制与界面"};
 void heading(const char* title) {
     ImGui::Spacing();
     ImGui::TextColored(mint, "%s", title);
@@ -110,6 +112,94 @@ void Controls::volumeInput(Vec uv, bool inside) {
         ImGui::SetMouseCursor(ImGuiMouseCursor_ResizeAll);
 }
 
+void Controls::setPreset(int preset) {
+    fire = true;
+    burn = Combustion{};
+    burn.preset = preset;
+    p = Params{};
+    p.obstacle = 0;
+    p.pitch = .175f;
+    p.yaw = .36f;
+    p.distance = 1.64f;
+    p.lift = 1.10f;
+    p.decay = .84f;
+    p.swirl = 18.f;
+    p.jet = .57f;
+    p.extinction = 32.f;
+    p.brush = .047f;
+    p.exposure = 1.f;
+    if (preset == 1) {
+        p.jet = 1.10f;
+        p.lift = .54f;
+        p.swirl = 12.f;
+        p.yaw = -.15f;
+        burn.rate = 4.8f;
+        burn.soot = .073f;
+    } else if (preset == 2) {
+        p.jet = .24f;
+        p.lift = .51f;
+        p.swirl = 2.2f;
+        p.distance = 1.53f;
+        p.pitch = .08f;
+        burn.rate = 6.9f;
+        burn.cooling = 3.5f;
+        burn.soot = .018f;
+        burn.bloom = .18f;
+    }
+    reset = true;
+}
+Params Controls::push() const {
+    Params data = p;
+    if (fire) {
+        // The fire pipeline uses the 2D obstacle and color slots for reaction parameters.
+        data.center = {burn.rate, burn.ignition};
+        data.wall = {burn.heat, burn.soot};
+        data.color[0] = burn.supply;
+        data.color[1] = burn.cooling;
+        data.color[2] = burn.bloom;
+        data.emit = (burn.preset << 2) | (burn.pilot ? 2 : 0) | p.emit;
+    }
+    return data;
+}
+void Controls::firePanel() {
+    heading("燃烧实验");
+    for (int j = 0; j < 3; j++) {
+        if (j)
+            ImGui::SameLine();
+        bool selected = burn.preset == j;
+        if (selected)
+            ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(.63f, .245f, .076f, 1));
+        if (ImGui::Button(scenarios[j], {90, 29}) && !selected)
+            setPreset(j);
+        if (selected)
+            ImGui::PopStyleColor();
+    }
+    bool feed = p.emit != 0;
+    if (ImGui::Checkbox("供给燃料  F", &feed))
+        p.emit = feed;
+    ImGui::SameLine(150);
+    ImGui::Checkbox("引火  I", &burn.pilot);
+    slider("燃料浓度", burn.supply, .1f, 2);
+    slider("点火阈值", burn.ignition, .1f, 1);
+    slider("反应速率", burn.rate, .2f, 10);
+    slider("放热系数", burn.heat, .1f, 4);
+    slider("冷却速率", burn.cooling, .4f, 6);
+    slider("产烟系数", burn.soot, 0, .4f);
+    heading("体积与光照");
+    slider("辉光", burn.bloom, 0, 1);
+    slider("曝光", p.exposure, .1f, 2.5f);
+    slider("烟尘消光", p.extinction, 0, 80);
+    ImGui::Checkbox("自动环绕", &orbit);
+    if (ImGui::CollapsingHeader("流场与交互")) {
+        slider("浮力", p.lift, 0, 2);
+        slider("涡量增强", p.swirl, 0, 30);
+        slider("水平风", p.wind, -.55f, .55f);
+        slider("喷射速度", p.jet, 0, 1.5f);
+        slider("画笔半径", p.brush, .008f, .12f);
+        slider("烟雾耗散", p.decay, 0, 2);
+    }
+}
+
 void Controls::draw(const Gpu& gpu, VkDescriptorSet texture) {
     auto& io = ImGui::GetIO();
     auto size = io.DisplaySize;
@@ -120,9 +210,9 @@ void Controls::draw(const Gpu& gpu, VkDescriptorSet texture) {
     ImVec2 end = {origin.x + side, origin.y + side};
     canvas->AddImage((ImTextureID)texture, origin, end);
     canvas->AddRect(origin, end, IM_COL32(31, 45, 61, 255));
-    const auto viewNames = volume ? views : modes;
-    int viewCount = volume ? IM_ARRAYSIZE(views) : IM_ARRAYSIZE(modes);
-    switchMode = false;
+    const auto viewNames = fire ? fireViews : volume ? views : modes;
+    int viewCount = fire ? IM_ARRAYSIZE(fireViews) : volume ? IM_ARRAYSIZE(views) : IM_ARRAYSIZE(modes);
+    switchMode = switchFire = false;
     if (!io.WantTextInput && !ImGui::IsAnyItemActive()) {
         if (ImGui::IsKeyPressed(ImGuiKey_Space, false))
             paused = !paused;
@@ -131,6 +221,13 @@ void Controls::draw(const Gpu& gpu, VkDescriptorSet texture) {
         if (ImGui::IsKeyPressed(ImGuiKey_R, false))
             reset = true;
         switchMode = ImGui::IsKeyPressed(ImGuiKey_F2, false);
+        switchFire = ImGui::IsKeyPressed(ImGuiKey_F3, false);
+        if (fire) {
+            if (ImGui::IsKeyPressed(ImGuiKey_F, false))
+                p.emit = 1 - p.emit;
+            if (ImGui::IsKeyPressed(ImGuiKey_I, false))
+                burn.pilot = !burn.pilot;
+        }
         for (int i = 0; i < viewCount; i++)
             if (ImGui::IsKeyPressed(ImGuiKey(ImGuiKey_1 + i), false))
                 p.mode = i;
@@ -140,6 +237,10 @@ void Controls::draw(const Gpu& gpu, VkDescriptorSet texture) {
     if (volume) {
         ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(8, 4));
         ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(7, 3));
+    }
+    if (fire) {
+        ImGui::PushStyleColor(ImGuiCol_CheckMark, ImVec4(1, .62f, .27f, 1));
+        ImGui::PushStyleColor(ImGuiCol_SliderGrab, ImVec4(1, .62f, .27f, 1));
     }
     ImGui::Begin("Fluid Lab", nullptr,
                  ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoResize | ImGuiWindowFlags_NoMove |
@@ -154,11 +255,15 @@ void Controls::draw(const Gpu& gpu, VkDescriptorSet texture) {
     ImGui::TextUnformatted("Fluid Lab");
     ImGui::PopFont();
     ImGui::Unindent(42);
-    ImGui::SameLine(210);
-    if (ImGui::Button(volume ? "切至 2D" : "切至 3D", {96, 30}))
+    ImGui::SameLine(176);
+    if (ImGui::Button(volume ? "2D" : "3D", {54, 30}))
         switchMode = true;
-    ImGui::TextColored(dim, volume ? "VULKAN    /    3D MAC    /    128 x 128 x 128"
-                                   : "VULKAN    /    2D MAC    /    1024 x 1024");
+    ImGui::SameLine();
+    if (ImGui::Button(fire ? "烟雾" : "火焰", {68, 30}))
+        switchFire = true;
+    ImGui::TextColored(dim, fire     ? "VULKAN    /    FIRE    /    128 x 128 x 128"
+                            : volume ? "VULKAN    /    3D MAC    /    128 x 128 x 128"
+                                     : "VULKAN    /    2D MAC    /    1024 x 1024");
     ImGui::Spacing();
     ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(.095f, .33f, .31f, 1));
     if (ImGui::Button(paused ? "继续" : "暂停", {91, 32}))
@@ -172,53 +277,56 @@ void Controls::draw(const Gpu& gpu, VkDescriptorSet texture) {
         reset = true;
     ImGui::SetNextItemWidth(-1);
     ImGui::Combo("##mode", &p.mode, viewNames, viewCount);
-    if (volume) {
-        heading("体积渲染");
-        bool shadows = p.shadow > 0;
-        if (ImGui::Checkbox("自阴影", &shadows))
-            p.shadow = shadows ? 1.f : 0.f;
+    if (fire)
+        firePanel();
+    else {
+        if (volume) {
+            heading("体积渲染");
+            bool shadows = p.shadow > 0;
+            if (ImGui::Checkbox("自阴影", &shadows))
+                p.shadow = shadows ? 1.f : 0.f;
+            ImGui::SameLine(150);
+            ImGui::Checkbox("自动环绕", &orbit);
+            slider("消光系数", p.extinction, 1, 80);
+            slider("反照率", p.albedo, 0, 1);
+            slider("光源方位", p.lightAngle, -3.142f, 3.142f);
+            slider("曝光", p.exposure, .15f, 3);
+        }
+        heading("流场参数");
+        slider("浮力", p.lift, 0, 1.5f);
+        slider("涡量增强", p.swirl, 0, 48);
+        slider("水平风", p.wind, -.55f, .55f);
+        slider("烟雾耗散", p.decay, 0, 2);
+        ImGui::AlignTextToFramePadding();
+        ImGui::TextUnformatted("压力迭代");
+        ImGui::SameLine(85);
+        ImGui::SetNextItemWidth(155);
+        if (ImGui::SliderInt("##pressure", &iterations, 8, 120, "", ImGuiSliderFlags_AlwaysClamp))
+            iterations &= ~1;
+        ImGui::SameLine(248);
+        ImGui::Text("%d", iterations);
+        heading("交互与发射器");
+        bool jets = p.emit != 0, block = p.obstacle != 0;
+        if (ImGui::Checkbox("持续喷射", &jets))
+            p.emit = jets;
         ImGui::SameLine(150);
-        ImGui::Checkbox("自动环绕", &orbit);
-        slider("消光系数", p.extinction, 1, 80);
-        slider("反照率", p.albedo, 0, 1);
-        slider("光源方位", p.lightAngle, -3.142f, 3.142f);
-        slider("曝光", p.exposure, .15f, 3);
+        if (ImGui::Checkbox(volume ? "球形障碍物" : "圆形障碍物", &block))
+            p.obstacle = block;
+        slider("喷射速度", p.jet, 0, 1.1f);
+        if (block)
+            slider("障碍半径", p.radius, .025f, .2f);
+        p.center.x = std::clamp(p.center.x, p.radius + .003f, .997f - p.radius);
+        p.center.y = std::clamp(p.center.y, p.radius + .003f, .997f - p.radius);
+        slider("画笔半径", p.brush, .008f, .12f);
+        if (!volume) {
+            ImGui::Checkbox("自动换色", &automaticColor);
+            ImGui::SameLine(150);
+            ImGui::TextUnformatted("笔刷颜色");
+            ImGui::SameLine();
+            if (ImGui::ColorEdit3("##ink", p.color, ImGuiColorEditFlags_NoInputs | ImGuiColorEditFlags_NoLabel))
+                automaticColor = false;
+        }
     }
-    heading("流场参数");
-    slider("浮力", p.lift, 0, 1.5f);
-    slider("涡量增强", p.swirl, 0, 48);
-    slider("水平风", p.wind, -.55f, .55f);
-    slider("烟雾耗散", p.decay, 0, 2);
-    ImGui::AlignTextToFramePadding();
-    ImGui::TextUnformatted("压力迭代");
-    ImGui::SameLine(85);
-    ImGui::SetNextItemWidth(155);
-    if (ImGui::SliderInt("##pressure", &iterations, 8, 120, "", ImGuiSliderFlags_AlwaysClamp))
-        iterations &= ~1;
-    ImGui::SameLine(248);
-    ImGui::Text("%d", iterations);
-    heading("交互与发射器");
-    bool jets = p.emit != 0, block = p.obstacle != 0;
-    if (ImGui::Checkbox("持续喷射", &jets))
-        p.emit = jets;
-    ImGui::SameLine(150);
-    if (ImGui::Checkbox(volume ? "球形障碍物" : "圆形障碍物", &block))
-        p.obstacle = block;
-    slider("喷射速度", p.jet, 0, 1.1f);
-    if (block)
-        slider("障碍半径", p.radius, .025f, .2f);
-    p.center.x = std::clamp(p.center.x, p.radius + .003f, .997f - p.radius);
-    p.center.y = std::clamp(p.center.y, p.radius + .003f, .997f - p.radius);
-    slider("画笔半径", p.brush, .008f, .12f);
-    if (!volume) {
-        ImGui::Checkbox("自动换色", &automaticColor);
-        ImGui::SameLine(150);
-        ImGui::TextUnformatted("笔刷颜色");
-        ImGui::SameLine();
-        if (ImGui::ColorEdit3("##ink", p.color, ImGuiColorEditFlags_NoInputs | ImGuiColorEditFlags_NoLabel))
-            automaticColor = false;
-    }
-
     for (int i = 0; i < Stages; i++)
         smooth[i] += .08 * (gpu.ms[i] - smooth[i]);
     renderMs += .08 * (gpu.drawMs - renderMs);
@@ -230,7 +338,7 @@ void Controls::draw(const Gpu& gpu, VkDescriptorSet texture) {
     ImGui::Separator();
     ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(8, volume ? 1.f : 3.f));
     for (int i = 0; i <= Stages; i++) {
-        if (!volume && i == Lighting)
+        if ((!volume && i == Lighting) || (!fire && (i == React || i == Bloom || i == Composite)))
             continue;
         double val = i == Stages ? renderMs : smooth[i];
         auto pos = ImGui::GetCursorScreenPos();
@@ -246,6 +354,8 @@ void Controls::draw(const Gpu& gpu, VkDescriptorSet texture) {
     ImGui::Spacing();
     ImGui::TextColored(dim, "%s", gpu.props.deviceName);
     ImGui::End();
+    if (fire)
+        ImGui::PopStyleColor(2);
     if (volume)
         ImGui::PopStyleVar(2);
     {
@@ -271,12 +381,15 @@ void Controls::draw(const Gpu& gpu, VkDescriptorSet texture) {
                               6);
         canvas->AddText({x, y}, col, text);
     };
-    tag(origin.x + 24, origin.y + 22, viewNames[p.mode], accent);
+    tag(origin.x + 24, origin.y + 22, viewNames[p.mode], fire ? IM_COL32(255, 174, 94, 255) : accent);
+    if (fire)
+        tag(origin.x + 24, origin.y + 60, scenarios[burn.preset], IM_COL32(236, 228, 215, 255));
     char clock[64];
     snprintf(clock, sizeof clock, "%s   /   %07.2f s", paused ? "PAUSED" : "LIVE", p.time);
     tag(end.x - 24 - ImGui::CalcTextSize(clock).x, origin.y + 22, clock, accent);
     tag(origin.x + 24, end.y - 39,
-        volume ? "左键旋转    滚轮缩放    右键注烟    F2 切至 2D"
-               : "左键绘制    右键搅动    拖动圆盘    1-7 切换视图",
+        fire     ? "左键旋转    滚轮缩放    右键添火    F3 切至烟雾"
+        : volume ? "左键旋转    滚轮缩放    右键注烟    F2 切至 2D"
+                 : "左键绘制    右键搅动    拖动圆盘    1-7 切换视图",
         IM_COL32(199, 216, 232, 255));
 }

@@ -1,0 +1,179 @@
+#version 460
+// Unit square, y down. A texel stores its right and bottom face velocities.
+// Pressure absorbs dt / (rho * dx), so the discrete gradient is a difference.
+layout(local_size_x=16,local_size_y=16) in;
+layout(binding=0,rg32f) uniform image2D velocity;
+layout(binding=1,rg32f) uniform image2D temp;
+layout(binding=2,r32f) uniform image2D omega;
+layout(binding=3,r32f) uniform image2D divIn;
+layout(binding=4,r32f) uniform image2D pressure;
+layout(binding=5,r32f) uniform image2D nextPressure;
+layout(binding=6,rgba32f) uniform image2D dye;
+layout(binding=7,rgba32f) uniform image2D predictor;
+layout(binding=8,rgba32f) uniform image2D corrected;
+layout(binding=9,rgba8) uniform image2D outputColor;
+layout(binding=10) uniform sampler2D velocityTex;
+layout(binding=11) uniform sampler2D dyeTex;
+layout(binding=12) uniform sampler2D predictedTex;
+layout(push_constant) uniform Push {
+    vec2 mouse,delta,center,wall;
+    float dt,time,radius,brush;
+    float lift,swirl,decay,wind;
+    vec3 color;
+    float jet;
+    int stroke,mode,emit,obstacle;
+} p;
+const ivec2 X=ivec2(1,0),Y=ivec2(0,1);
+const int n=1024;
+const float h=1./n;
+vec2 uv(ivec2 i){return (vec2(i)+.5)*h;}
+bool outside(ivec2 i){return any(lessThan(i,ivec2(0)))||any(greaterThanEqual(i,ivec2(n)));}
+bool disk(ivec2 i){
+    vec2 q=uv(i)-p.center;
+    return p.obstacle!=0 && dot(q,q)<p.radius*p.radius;
+}
+bool solid(ivec2 i){return outside(i)||disk(i);}
+vec2 constrainFaces(ivec2 i,vec2 v){
+    if(disk(i)||disk(i+X)) v.x=p.wall.x;
+    if(disk(i)||disk(i+Y)) v.y=p.wall.y;
+    if(i.x==n-1)v.x=0.;
+    if(i.y==n-1)v.y=0.;
+    return v;
+}
+vec2 face(ivec2 i){return outside(i)?vec2(0):imageLoad(velocity,i).xy;}
+vec2 provisional(ivec2 i){return outside(i)?vec2(0):imageLoad(temp,i).xy;}
+vec2 flow(vec2 pos){
+    return vec2(textureLod(velocityTex,pos-vec2(.5*h,0),0).r,
+                textureLod(velocityTex,pos-vec2(0,.5*h),0).g);
+}
+vec2 trace(vec2 pos,float dt){
+    vec2 end=pos-dt*flow(pos-.5*dt*flow(pos));
+    if(p.obstacle!=0){
+        // Clip the backtrace against the first circle intersection.
+        vec2 d=end-pos,r=pos-p.center;
+        float a=dot(d,d),b=dot(d,r),c=dot(r,r)-p.radius*p.radius;
+        float disc=b*b-a*c;
+        if(b<0 && disc>0 && c>0) end=pos+d*clamp(c/(-b+sqrt(disc)),0.,1.);
+    }
+    return clamp(end,vec2(0),vec2(1));
+}
+float vort(ivec2 i){return outside(i)?0.:imageLoad(omega,i).x;}
+float pr(ivec2 i){return imageLoad(pressure,clamp(i,ivec2(0),ivec2(n-1))).x;}
+float dab(vec2 pos){
+    vec2 r=pos-p.mouse;
+    r+=p.delta*clamp(-dot(r,p.delta)/max(dot(p.delta,p.delta),1e-8),0.,1.);
+    return exp(-2.4*dot(r,r)/(p.brush*p.brush));
+}
+vec3 sourceColor(int k){
+    if(k==0)return vec3(.012,.62,1.);
+    if(k==1)return vec3(1.,.15,.037);
+    return vec3(.51,.06,1.);
+}
+float jetWeight(vec2 x,int k){
+    float t=p.time*1.65+k*2.1;
+    vec2 z=(x-vec2(.5+.184*(k-1)+.03*sin(t),.892+.014*cos(t)))/vec2(.019,.029);
+    return exp(-dot(z,z));
+}
+vec3 signedColor(float v){
+    return (v<0.?vec3(.16,.65,1.):vec3(1.,.38,.12))*(1.-exp(-abs(v)));
+}
+void main(){
+    ivec2 i=ivec2(gl_GlobalInvocationID.xy);
+    vec2 x=uv(i);
+#ifdef PASS_advect
+    vec2 u=vec2(.5*h,0),v=u.yx;
+    vec2 a=vec2(textureLod(velocityTex,trace(x+u,p.dt)-u,0).r,
+                textureLod(velocityTex,trace(x+v,p.dt)-v,0).g);
+    imageStore(temp,i,vec4(constrainFaces(i,a*exp(-.24*p.dt)),0,0));
+#endif
+#ifdef PASS_curl
+    // Circulation at the bottom-right corner.
+    vec2 a=provisional(i);
+    float w=provisional(i+X).y-a.y-provisional(i+Y).x+a.x;
+    imageStore(omega,i,vec4(solid(i)?0.:w));
+#endif
+#ifdef PASS_force
+    vec2 grad=abs(vec2(vort(i+X),vort(i+Y)))-abs(vec2(vort(i-X),vort(i-Y)));
+    vec2 normal=grad/max(1.e-6,length(grad));
+    vec2 a=p.swirl*vort(i)*vec2(normal.y,-normal.x);
+    vec4 smoke=imageLoad(dye,i);
+    a+=vec2(p.wind,-p.lift*smoke.a);
+    vec2 v=provisional(i)+a*p.dt;
+    if(p.emit!=0){
+        for(int k=0;k<3;k++){
+            float w=jetWeight(x,k);
+            float angle=.32*(1-k)+.36*sin(3.5*p.time+k*1.9);
+            v=mix(v,p.jet*vec2(angle,-1.),1.-exp(-p.dt*48.*w));
+        }
+    }
+    if(p.stroke!=0){
+        vec2 drag=clamp(p.delta/p.dt,vec2(-1.3),vec2(1.3));
+        v=mix(v,drag,1.-exp(-p.dt*80.*dab(x)));
+    }
+    imageStore(temp,i,vec4(constrainFaces(i,clamp(v,vec2(-2.),vec2(2.))),0,0));
+#endif
+#ifdef PASS_divergence
+    vec2 v=provisional(i);
+    float d=v.x-provisional(i-X).x+v.y-provisional(i-Y).y;
+    imageStore(divIn,i,vec4(disk(i)?0.:d));
+#endif
+#ifdef PASS_pressure
+    // Neumann condition on fluid-solid faces. Warm start from the previous step.
+    vec4 m=vec4(!solid(i-X),!solid(i+X),!solid(i-Y),!solid(i+Y));
+    vec4 q=vec4(pr(i-X),pr(i+X),pr(i-Y),pr(i+Y));
+    float result=(dot(q,m)-imageLoad(divIn,i).x)/max(1.,dot(m,vec4(1)));
+    imageStore(nextPressure,i,vec4(disk(i)?0.:mix(pr(i),result,.92)));
+#endif
+#ifdef PASS_project
+    vec2 v=provisional(i)-(vec2(pr(i+X),pr(i+Y))-pr(i));
+    imageStore(velocity,i,vec4(constrainFaces(i,v),0,0));
+#endif
+#ifdef PASS_transport
+    vec4 adv=textureLod(dyeTex,trace(x,p.dt),0.);
+    imageStore(predictor,i,disk(i)?vec4(0):adv);
+#endif
+#ifdef PASS_correct
+    // MacCormack correction, limited by the departure stencil.
+    vec2 back=trace(x,p.dt);
+    vec4 rev=textureLod(predictedTex,trace(x,-p.dt),0);
+    vec4 s=imageLoad(predictor,i)+.5*(imageLoad(dye,i)-rev);
+    ivec2 j=clamp(ivec2(floor(back*n-.5)),ivec2(0),ivec2(n-2));
+    vec4 a=imageLoad(dye,j),b=imageLoad(dye,j+X),c=imageLoad(dye,j+Y),d=imageLoad(dye,j+X+Y);
+    s=clamp(s,min(min(a,b),min(c,d)),max(max(a,b),max(c,d)));
+    s*=exp(-p.dt*vec4(vec3(p.decay),1.3));
+    if(p.emit!=0){
+        for(int k=0;k<3;k++)
+            s=mix(s,vec4(sourceColor(k)*(1.55+.84*sin(15.*p.time+k)),1.2),1.-exp(-p.dt*32.*jetWeight(x,k)));
+    }
+    if(p.stroke==1)s=mix(s,vec4(p.color*3.,1.3),1.-exp(-p.dt*95.*dab(x)));
+    imageStore(corrected,i,disk(i)?vec4(0):s);
+#endif
+#ifdef PASS_display
+    vec4 smoke=imageLoad(dye,i);
+    vec2 vel=face(i);
+    vec3 col=vec3(.012,.02,.038);
+    if(p.mode==0){
+        // Shallow relief from the density gradient keeps compact folds legible.
+        vec3 ahead=textureLod(dyeTex,x-vec2(.004,.006),0).rgb;
+        vec3 behind=textureLod(dyeTex,x+vec2(.004,.006),0).rgb;
+        float light=.96+.26*clamp(length(behind)-length(ahead),-1.,1.);
+        col+=light*pow(1.-exp(-smoke.rgb*1.45),vec3(.79));
+    }else if(p.mode==1){
+        vec3 direction=.55+.45*cos(atan(vel.y,vel.x)+vec3(0,2,4));
+        col+=direction*(1.-exp(-length(vel)*7.));
+    }else if(p.mode==2)col+=signedColor(pr(i)*3.);
+    else if(p.mode==3)col+=signedColor(imageLoad(divIn,i).x*250.);
+    else if(p.mode==4)col+=signedColor(350.*(vel.x-face(i-X).x+vel.y-face(i-Y).y));
+    else if(p.mode==5)col+=signedColor(vort(i)*44.);
+    else col+=vec3(1.,.4,.08)*(1.-exp(-smoke.a*2.));
+    if(p.obstacle!=0){
+        float dist=length(x-p.center)-p.radius;
+        float rim=1.-smoothstep(.0006,.002,abs(dist));
+        vec2 q=(x-p.center)/p.radius;
+        if(dist<0.)col=vec3(.062,.093,.13)+.032*(1.-q.y)+.012*step(.86,fract((x.x+x.y)*72.));
+        col=mix(col,vec3(.52,.76,.82),rim*.85);
+        if(length(x-p.center)<.004)col=vec3(.65,.86,.9);
+    }
+    imageStore(outputColor,i,vec4(col,1));
+#endif
+}

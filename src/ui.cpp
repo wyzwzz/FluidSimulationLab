@@ -1,0 +1,220 @@
+#include "lab.hpp"
+#include <algorithm>
+#include <cmath>
+#include <numeric>
+
+namespace {
+constexpr ImVec4 mint{.34f, .91f, .79f, 1}, dim{.53f, .62f, .70f, 1};
+constexpr ImU32 accent = IM_COL32(88, 232, 201, 255);
+const char* modes[] = {"彩色烟雾", "速度方向", "压力", "投影前散度", "投影后散度", "涡量", "温度"};
+const char* labels[] = {"速度平流", "涡量计算", "浮力与外力", "计算散度", "压力迭代",
+                        "压力投影", "烟雾输运", "校正与注入", "场可视化", "绘制与界面"};
+void heading(const char* title) {
+    ImGui::Spacing();
+    ImGui::TextColored(mint, "%s", title);
+    ImGui::Separator();
+}
+void slider(const char* name, float& value, float lo, float hi) {
+    ImGui::PushID(name);
+    ImGui::AlignTextToFramePadding();
+    ImGui::TextUnformatted(name);
+    ImGui::SameLine(85);
+    ImGui::SetNextItemWidth(155);
+    ImGui::SliderFloat("##s", &value, lo, hi, "", ImGuiSliderFlags_AlwaysClamp);
+    ImGui::SameLine(248);
+    ImGui::Text("%.3f", value);
+    ImGui::PopID();
+}
+} // namespace
+
+void initStyle() {
+    ImGuiIO& io = ImGui::GetIO();
+    io.IniFilename = nullptr;
+    io.ConfigFlags |= ImGuiConfigFlags_NavEnableKeyboard;
+    const char* font = "C:/Windows/Fonts/msyh.ttc";
+    if (!fs::exists(font))
+        throw std::runtime_error("Microsoft YaHei required");
+    io.Fonts->AddFontFromFileTTF(font, 17, nullptr, io.Fonts->GetGlyphRangesChineseFull());
+    io.Fonts->AddFontFromFileTTF("C:/Windows/Fonts/segoeuib.ttf", 26);
+    auto& s = ImGui::GetStyle();
+    s.WindowPadding = {21, 18};
+    s.ItemSpacing = {8, 6};
+    s.FramePadding = {8, 4};
+    s.WindowBorderSize = 0;
+    s.FrameRounding = 5;
+    s.GrabRounding = 4;
+    s.ScrollbarSize = 9;
+    auto c = s.Colors;
+    c[ImGuiCol_WindowBg] = {.061f, .083f, .115f, 1};
+    c[ImGuiCol_Text] = {.87f, .91f, .96f, 1};
+    c[ImGuiCol_Separator] = {.15f, .20f, .26f, 1};
+    c[ImGuiCol_Button] = c[ImGuiCol_FrameBg] = {.113f, .15f, .198f, 1};
+    c[ImGuiCol_ButtonHovered] = c[ImGuiCol_FrameBgHovered] = {.17f, .25f, .31f, 1};
+    c[ImGuiCol_ButtonActive] = c[ImGuiCol_FrameBgActive] = {.12f, .32f, .33f, 1};
+    c[ImGuiCol_SliderGrab] = c[ImGuiCol_CheckMark] = mint;
+    c[ImGuiCol_SliderGrabActive] = {.8f, 1, .94f, 1};
+}
+void Controls::input(Vec uv, bool left, bool right, bool pressed, bool inside) {
+    p.stroke = 0;
+    p.wall = {};
+    p.delta = {};
+    p.mouse = uv;
+    if (pressed && inside) {
+        offset = {p.center.x - uv.x, p.center.y - uv.y};
+        dragging = left && p.obstacle && std::hypot(offset.x, offset.y) < p.radius;
+        stirring = !dragging;
+        last = uv;
+    }
+    if (!left && !right)
+        dragging = stirring = false;
+    if (dragging && left) {
+        auto axis = [&](float pos, float& center, float& speed) {
+            float dest = std::clamp(pos, p.radius + .003f, .997f - p.radius);
+            speed = std::clamp((dest - center) / p.dt, -1.25f, 1.25f);
+            center += speed * p.dt;
+        };
+        axis(uv.x + offset.x, p.center.x, p.wall.x);
+        axis(uv.y + offset.y, p.center.y, p.wall.y);
+    } else if (stirring && inside) {
+        p.delta = {uv.x - last.x, uv.y - last.y};
+        p.stroke = left ? 1 : 2;
+        if (automaticColor)
+            ImGui::ColorConvertHSVtoRGB(std::fmod(.53f + .16f * p.time, 1.f), .94f, 1, p.color[0], p.color[1],
+                                        p.color[2]);
+    }
+    last = uv;
+}
+
+void Controls::draw(const Gpu& gpu, VkDescriptorSet texture) {
+    auto& io = ImGui::GetIO();
+    auto size = io.DisplaySize;
+    constexpr float panel = 340;
+    side = std::min(size.x - panel, size.y);
+    origin = {(size.x - panel - side) * .5f, (size.y - side) * .5f};
+    auto canvas = ImGui::GetBackgroundDrawList();
+    ImVec2 end = {origin.x + side, origin.y + side};
+    canvas->AddImage((ImTextureID)texture, origin, end);
+    canvas->AddRect(origin, end, IM_COL32(31, 45, 61, 255));
+    if (!io.WantTextInput && !ImGui::IsAnyItemActive()) {
+        if (ImGui::IsKeyPressed(ImGuiKey_Space, false))
+            paused = !paused;
+        if (ImGui::IsKeyPressed(ImGuiKey_N))
+            single = true;
+        if (ImGui::IsKeyPressed(ImGuiKey_R, false))
+            reset = true;
+        for (int i = 0; i < 7; i++)
+            if (ImGui::IsKeyPressed(ImGuiKey(ImGuiKey_1 + i), false))
+                p.mode = i;
+    }
+    ImGui::SetNextWindowPos({size.x - panel, 0});
+    ImGui::SetNextWindowSize({panel, size.y});
+    ImGui::Begin("Fluid Lab", nullptr,
+                 ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoResize | ImGuiWindowFlags_NoMove |
+                     ImGuiWindowFlags_NoSavedSettings);
+    auto dl = ImGui::GetWindowDrawList();
+    auto top = ImGui::GetCursorScreenPos();
+    for (int j = 0; j < 3; j++)
+        dl->AddBezierCubic({top.x, top.y + 11 + 7 * j}, {top.x + 12, top.y - 1 + 7 * j},
+                           {top.x + 18, top.y + 19 + 7 * j}, {top.x + 31, top.y + 6 + 7 * j}, accent, 2.6f);
+    ImGui::Indent(42);
+    ImGui::PushFont(io.Fonts->Fonts[1]);
+    ImGui::TextUnformatted("Fluid Lab");
+    ImGui::PopFont();
+    ImGui::Unindent(42);
+    ImGui::TextColored(dim, "VULKAN    /    2D MAC    /    1024 x 1024");
+    ImGui::Spacing();
+    ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(.095f, .33f, .31f, 1));
+    if (ImGui::Button(paused ? "继续" : "暂停", {91, 32}))
+        paused = !paused;
+    ImGui::PopStyleColor();
+    ImGui::SameLine();
+    if (ImGui::Button("单步", {90, 32}))
+        single = true;
+    ImGui::SameLine();
+    if (ImGui::Button("重置", {90, 32}))
+        reset = true;
+    ImGui::SetNextItemWidth(-1);
+    ImGui::Combo("##mode", &p.mode, modes, IM_ARRAYSIZE(modes));
+    heading("流场参数");
+    slider("浮力", p.lift, 0, 1.5f);
+    slider("涡量增强", p.swirl, 0, 48);
+    slider("水平风", p.wind, -.55f, .55f);
+    slider("烟雾耗散", p.decay, 0, 2);
+    ImGui::AlignTextToFramePadding();
+    ImGui::TextUnformatted("压力迭代");
+    ImGui::SameLine(85);
+    ImGui::SetNextItemWidth(155);
+    if (ImGui::SliderInt("##pressure", &iterations, 8, 120, "", ImGuiSliderFlags_AlwaysClamp))
+        iterations &= ~1;
+    ImGui::SameLine(248);
+    ImGui::Text("%d", iterations);
+    heading("交互与发射器");
+    bool jets = p.emit != 0, block = p.obstacle != 0;
+    if (ImGui::Checkbox("持续喷射", &jets))
+        p.emit = jets;
+    ImGui::SameLine(150);
+    if (ImGui::Checkbox("圆形障碍物", &block))
+        p.obstacle = block;
+    slider("喷射速度", p.jet, 0, 1.1f);
+    slider("障碍半径", p.radius, .025f, .2f);
+    p.center.x = std::clamp(p.center.x, p.radius + .003f, .997f - p.radius);
+    p.center.y = std::clamp(p.center.y, p.radius + .003f, .997f - p.radius);
+    slider("画笔半径", p.brush, .008f, .12f);
+    ImGui::Checkbox("自动换色", &automaticColor);
+    ImGui::SameLine(150);
+    ImGui::TextUnformatted("笔刷颜色");
+    ImGui::SameLine();
+    if (ImGui::ColorEdit3("##ink", p.color, ImGuiColorEditFlags_NoInputs | ImGuiColorEditFlags_NoLabel))
+        automaticColor = false;
+
+    for (int i = 0; i < Stages; i++)
+        smooth[i] += .08 * (gpu.ms[i] - smooth[i]);
+    renderMs += .08 * (gpu.drawMs - renderMs);
+    double total = std::accumulate(smooth.begin(), smooth.end(), renderMs);
+    ImGui::Spacing();
+    ImGui::TextColored(mint, "GPU 计时");
+    ImGui::SameLine(125);
+    ImGui::Text("%.2f ms   /   %.0f FPS", total, io.Framerate);
+    ImGui::Separator();
+    ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(8, 3));
+    for (int i = 0; i <= Stages; i++) {
+        double val = i == Stages ? renderMs : smooth[i];
+        auto pos = ImGui::GetCursorScreenPos();
+        float y = pos.y + 7;
+        dl->AddRectFilled({pos.x + 94, y}, {pos.x + 207, y + 5}, IM_COL32(38, 53, 68, 255), 2);
+        float length = float(113 * val / std::max(.0001, total));
+        dl->AddRectFilled({pos.x + 94, y}, {pos.x + 94 + length, y + 5}, accent, 2);
+        ImGui::TextColored(dim, "%s", labels[i]);
+        ImGui::SameLine(244);
+        ImGui::Text("%.3f", val);
+    }
+    ImGui::PopStyleVar();
+    ImGui::Spacing();
+    ImGui::TextColored(dim, "%s", gpu.props.deviceName);
+    ImGui::End();
+    {
+        Vec uv = {(io.MousePos.x - origin.x) / side, (io.MousePos.y - origin.y) / side};
+        bool inside = !io.WantCaptureMouse && uv.x >= 0 && uv.x <= 1 && uv.y >= 0 && uv.y <= 1;
+        input(uv, io.MouseDown[0], io.MouseDown[1], ImGui::IsMouseClicked(0) || ImGui::IsMouseClicked(1),
+              inside);
+        if (inside) {
+            bool over = p.obstacle && std::hypot(uv.x - p.center.x, uv.y - p.center.y) < p.radius;
+            if (over || dragging)
+                ImGui::SetMouseCursor(ImGuiMouseCursor_ResizeAll);
+            else
+                canvas->AddCircle(io.MousePos, side * p.brush, IM_COL32(200, 230, 255, 160));
+        }
+    }
+    auto tag = [&](float x, float y, const char* text, ImU32 col) {
+        auto extent = ImGui::CalcTextSize(text);
+        canvas->AddRectFilled({x - 10, y - 6}, {x + extent.x + 10, y + extent.y + 6}, IM_COL32(12, 20, 29, 207),
+                              6);
+        canvas->AddText({x, y}, col, text);
+    };
+    tag(origin.x + 24, origin.y + 22, modes[p.mode], accent);
+    char clock[64];
+    snprintf(clock, sizeof clock, "%s   /   %07.2f s", paused ? "PAUSED" : "LIVE", p.time);
+    tag(end.x - 24 - ImGui::CalcTextSize(clock).x, origin.y + 22, clock, accent);
+    tag(origin.x + 24, end.y - 39, "左键绘制    右键搅动    拖动圆盘    1-7 切换视图",
+        IM_COL32(199, 216, 232, 255));
+}

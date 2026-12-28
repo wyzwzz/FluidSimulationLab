@@ -1,0 +1,185 @@
+#include "lab.hpp"
+#include <imgui_impl_vulkan.h>
+#include <fstream>
+#include <stdexcept>
+
+namespace {
+constexpr VkFormat formats[FieldCount] = {VK_FORMAT_R32G32_SFLOAT,       VK_FORMAT_R32G32_SFLOAT,
+                                          VK_FORMAT_R32_SFLOAT,          VK_FORMAT_R32_SFLOAT,
+                                          VK_FORMAT_R32_SFLOAT,          VK_FORMAT_R32_SFLOAT,
+                                          VK_FORMAT_R32G32B32A32_SFLOAT, VK_FORMAT_R32G32B32A32_SFLOAT,
+                                          VK_FORMAT_R32G32B32A32_SFLOAT, VK_FORMAT_R8G8B8A8_UNORM};
+constexpr Field sampled[] = {Velocity, Dye, Predictor};
+constexpr int bindingCount = FieldCount + int(std::size(sampled));
+void barrier(VkCommandBuffer cmd, VkPipelineStageFlags src, VkPipelineStageFlags dst) {
+    VkMemoryBarrier b{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+    b.srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT;
+    b.dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
+    vkCmdPipelineBarrier(cmd, src, dst, 0, 1, &b, 0, nullptr, 0, nullptr);
+}
+VkPipeline compile(Gpu& gpu, VkPipelineLayout layout, const fs::path& file) {
+    std::ifstream stream(file, std::ios::ate | std::ios::binary);
+    auto bytes = stream.tellg();
+    if (bytes <= 0 || size_t(bytes) % 4)
+        throw std::runtime_error("Missing or invalid shader " + file.string());
+    std::vector<uint32_t> code(size_t(bytes) / 4);
+    stream.seekg(0);
+    if (!stream.read(reinterpret_cast<char*>(code.data()), bytes))
+        throw std::runtime_error("SPIR-V read failed");
+    VkShaderModuleCreateInfo mi{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
+    mi.codeSize = size_t(bytes);
+    mi.pCode = code.data();
+    VkShaderModule module;
+    check(vkCreateShaderModule(gpu.device, &mi, nullptr, &module));
+    VkComputePipelineCreateInfo info{VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO};
+    info.layout = layout;
+    info.stage = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO};
+    info.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
+    info.stage.module = module;
+    info.stage.pName = "main";
+    VkPipeline pipeline{};
+    auto r = vkCreateComputePipelines(gpu.device, VK_NULL_HANDLE, 1, &info, nullptr, &pipeline);
+    vkDestroyShaderModule(gpu.device, module, nullptr);
+    check(r);
+    return pipeline;
+}
+} // namespace
+void Fluid::init(const fs::path& path) {
+    auto device = gpu.device;
+    for (int i = 0; i < FieldCount; i++) {
+        auto& img = fields[i];
+        VkImageCreateInfo info{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
+        info.imageType = VK_IMAGE_TYPE_2D;
+        info.format = formats[i];
+        info.extent = {N, N, 1};
+        info.mipLevels = info.arrayLayers = 1;
+        info.samples = VK_SAMPLE_COUNT_1_BIT;
+        info.usage = VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT |
+                     VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
+        check(vkCreateImage(device, &info, nullptr, &img.handle));
+        VkMemoryRequirements req;
+        vkGetImageMemoryRequirements(device, img.handle, &req);
+        VkMemoryAllocateInfo alloc{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
+        alloc.allocationSize = req.size;
+        alloc.memoryTypeIndex = gpu.memoryType(req.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+        check(vkAllocateMemory(device, &alloc, nullptr, &img.memory));
+        check(vkBindImageMemory(device, img.handle, img.memory, 0));
+        img.view = gpu.makeView(img.handle, info.format);
+    }
+    VkSamplerCreateInfo si{VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO};
+    si.magFilter = si.minFilter = VK_FILTER_LINEAR;
+    si.addressModeU = si.addressModeV = si.addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+    check(vkCreateSampler(device, &si, nullptr, &sampler));
+    texture = ImGui_ImplVulkan_AddTexture(sampler, fields[Output].view, VK_IMAGE_LAYOUT_GENERAL);
+    VkDescriptorSetLayoutBinding b[bindingCount]{};
+    for (uint32_t i = 0; i < bindingCount; i++)
+        b[i] = {i,
+                i < FieldCount ? VK_DESCRIPTOR_TYPE_STORAGE_IMAGE : VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+                1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
+    VkDescriptorSetLayoutCreateInfo bi{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
+    bi.bindingCount = bindingCount;
+    bi.pBindings = b;
+    check(vkCreateDescriptorSetLayout(device, &bi, nullptr, &bindings));
+    VkDescriptorPoolSize counts[] = {
+        {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 4 * FieldCount},
+        {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 4 * uint32_t(std::size(sampled))}};
+    VkDescriptorPoolCreateInfo pi{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
+    pi.maxSets = 4;
+    pi.poolSizeCount = 2;
+    pi.pPoolSizes = counts;
+    check(vkCreateDescriptorPool(device, &pi, nullptr, &pool));
+    // Two independent flips: dye across frames and pressure across iterations.
+    for (int d = 0; d < 2; d++)
+        for (int p = 0; p < 2; p++) {
+            VkDescriptorSetAllocateInfo ai{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
+            ai.descriptorPool = pool;
+            ai.descriptorSetCount = 1;
+            ai.pSetLayouts = &bindings;
+            auto& set = sets[d][p];
+            check(vkAllocateDescriptorSets(device, &ai, &set));
+            for (int i = 0; i < bindingCount; i++) {
+                int f = i < FieldCount ? i : int(sampled[i - FieldCount]);
+                if (p && (f == Pressure || f == Scratch))
+                    f = Pressure + Scratch - f;
+                if (d && (f == Dye || f == Corrected))
+                    f = Dye + Corrected - f;
+                VkDescriptorImageInfo ii{sampler, fields[f].view, VK_IMAGE_LAYOUT_GENERAL};
+                VkWriteDescriptorSet w{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
+                w.dstSet = set;
+                w.dstBinding = i;
+                w.descriptorType = b[i].descriptorType;
+                w.descriptorCount = 1;
+                w.pImageInfo = &ii;
+                vkUpdateDescriptorSets(device, 1, &w, 0, nullptr);
+            }
+        }
+    VkPushConstantRange range{VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(Params)};
+    VkPipelineLayoutCreateInfo li{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
+    li.setLayoutCount = 1;
+    li.pSetLayouts = &bindings;
+    li.pushConstantRangeCount = 1;
+    li.pPushConstantRanges = &range;
+    check(vkCreatePipelineLayout(device, &li, nullptr, &layout));
+    for (int i = 0; i < Stages; i++)
+        passes[i] = compile(gpu, layout, path / (std::string(stageNames[i]) + ".spv"));
+}
+void Fluid::record(const Params& params, int iterations, bool step, bool reset) {
+    auto cmd = gpu.cmd;
+    constexpr auto compute = VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT;
+    constexpr auto transfer = VK_PIPELINE_STAGE_TRANSFER_BIT;
+    gpu.stamp(0);
+    if (reset || !initialized) {
+        VkImageSubresourceRange range{VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+        VkClearColorValue zero{};
+        for (auto& field : fields) {
+            VkImageMemoryBarrier b{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
+            b.image = field.handle;
+            b.subresourceRange = range;
+            b.srcQueueFamilyIndex = b.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+            b.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+            b.newLayout = VK_IMAGE_LAYOUT_GENERAL;
+            b.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+            vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, transfer, 0, 0, nullptr, 0, nullptr,
+                                 1, &b);
+            vkCmdClearColorImage(cmd, field.handle, VK_IMAGE_LAYOUT_GENERAL, &zero, 1, &range);
+        }
+        current = 0;
+        initialized = true;
+        barrier(cmd, transfer, compute);
+    } else
+        barrier(cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, compute);
+    vkCmdPushConstants(cmd, layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof params, &params);
+    // Even Jacobi counts always leave the final solution in Pressure.
+    for (int i = 0; i < Stages; i++) {
+        if (step || i == Stages - 1) {
+            vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, passes[i]);
+            int count = i == 4 ? 2 * (iterations / 2) : 1;
+            for (int k = 0; k < count; k++) {
+                vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, layout, 0, 1,
+                                        &sets[current][k % 2], 0, nullptr);
+                vkCmdDispatch(cmd, N / 16, N / 16, 1);
+                barrier(cmd, compute, i == Stages - 1 ? VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT : compute);
+            }
+            if (i == 7)
+                current = 1 - current;
+        }
+        gpu.stamp(i + 1);
+    }
+}
+Fluid::~Fluid() {
+    auto device = gpu.device;
+    vkDeviceWaitIdle(device);
+    if (texture)
+        ImGui_ImplVulkan_RemoveTexture(texture);
+    for (auto pipeline : passes)
+        vkDestroyPipeline(device, pipeline, nullptr);
+    vkDestroyPipelineLayout(device, layout, nullptr);
+    vkDestroyDescriptorPool(device, pool, nullptr);
+    vkDestroyDescriptorSetLayout(device, bindings, nullptr);
+    vkDestroySampler(device, sampler, nullptr);
+    for (auto& img : fields) {
+        vkDestroyImageView(device, img.view, nullptr);
+        vkDestroyImage(device, img.handle, nullptr);
+        vkFreeMemory(device, img.memory, nullptr);
+    }
+}

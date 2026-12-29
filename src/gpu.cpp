@@ -24,7 +24,7 @@ static VKAPI_ATTR VkBool32 VKAPI_CALL debugMessage(VkDebugUtilsMessageSeverityFl
     return VK_FALSE;
 }
 
-void Gpu::init(bool validation, bool automated, bool vsync) {
+void Gpu::init(bool validation, bool automated, bool vsync, int width, int height) {
     if (!glfwInit() || !glfwVulkanSupported())
         throw std::runtime_error("GLFW or Vulkan unavailable");
     glfwWindowHint(GLFW_CLIENT_API, GLFW_NO_API);
@@ -32,7 +32,7 @@ void Gpu::init(bool validation, bool automated, bool vsync) {
     glfwWindowHint(GLFW_FOCUS_ON_SHOW, !automated);
     if (automated)
         glfwWindowHint(GLFW_VISIBLE, GLFW_FALSE);
-    window = glfwCreateWindow(1240, 900, "Fluid Simulation Lab  /  Vulkan", nullptr, nullptr);
+    window = glfwCreateWindow(width, height, "Fluid Simulation Lab  /  Vulkan", nullptr, nullptr);
     if (!window)
         throw std::runtime_error("Window creation failed");
     glfwSetWindowSizeLimits(window, 810, 560, GLFW_DONT_CARE, GLFW_DONT_CARE);
@@ -106,24 +106,60 @@ void Gpu::init(bool validation, bool automated, bool vsync) {
     }
     if (!physical)
         throw std::runtime_error("No compatible Vulkan 1.3 graphics + compute device");
-    float priority = 1;
+    vkGetPhysicalDeviceQueueFamilyProperties(physical, &n, nullptr);
+    std::vector<VkQueueFamilyProperties> families(n);
+    vkGetPhysicalDeviceQueueFamilyProperties(physical, &n, families.data());
+    const float priorities[] = {1, 1};
     VkDeviceQueueCreateInfo qi{VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO};
     qi.queueFamilyIndex = family;
-    qi.queueCount = 1;
-    qi.pQueuePriorities = &priority;
+    qi.queueCount = std::min(2u, families[family].queueCount);
+    qi.pQueuePriorities = priorities;
     VkPhysicalDeviceVulkan13Features enable{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES};
     enable.dynamicRendering = enable.maintenance4 = VK_TRUE;
     VkPhysicalDeviceFeatures core{};
     core.shaderStorageImageExtendedFormats = VK_TRUE;
     VkDeviceCreateInfo di{VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO, &enable};
-    const char* ext = VK_KHR_SWAPCHAIN_EXTENSION_NAME;
-    di.enabledExtensionCount = 1;
-    di.ppEnabledExtensionNames = &ext;
+    std::vector<const char*> deviceExt{VK_KHR_SWAPCHAIN_EXTENSION_NAME};
+    check(vkEnumerateDeviceExtensionProperties(physical, nullptr, &n, nullptr));
+    std::vector<VkExtensionProperties> available(n);
+    check(vkEnumerateDeviceExtensionProperties(physical, nullptr, &n, available.data()));
+    auto has = [&](std::string_view name) {
+        return std::any_of(available.begin(), available.end(),
+                           [&](const auto& ext) { return name == ext.extensionName; });
+    };
+    budget = has(VK_EXT_MEMORY_BUDGET_EXTENSION_NAME);
+    if (budget)
+        deviceExt.push_back(VK_EXT_MEMORY_BUDGET_EXTENSION_NAME);
+    VkPhysicalDeviceRayQueryFeaturesKHR ray{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_QUERY_FEATURES_KHR};
+    VkPhysicalDeviceAccelerationStructureFeaturesKHR accel{
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ACCELERATION_STRUCTURE_FEATURES_KHR, &ray};
+    VkPhysicalDeviceVulkan12Features support12{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES, &accel};
+    VkPhysicalDeviceFeatures2 base{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, &support12};
+    vkGetPhysicalDeviceFeatures2(physical, &base);
+    VkPhysicalDeviceVulkan12Features features12{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES};
+    enable.pNext = &features12;
+    features12.timelineSemaphore = timeline = support12.timelineSemaphore;
+    rayQuery = ray.rayQuery && accel.accelerationStructure && support12.bufferDeviceAddress &&
+               has(VK_KHR_RAY_QUERY_EXTENSION_NAME) && has(VK_KHR_ACCELERATION_STRUCTURE_EXTENSION_NAME) &&
+               has(VK_KHR_DEFERRED_HOST_OPERATIONS_EXTENSION_NAME);
+    if (rayQuery) {
+        deviceExt.insert(deviceExt.end(),
+                         {VK_KHR_RAY_QUERY_EXTENSION_NAME, VK_KHR_ACCELERATION_STRUCTURE_EXTENSION_NAME,
+                          VK_KHR_DEFERRED_HOST_OPERATIONS_EXTENSION_NAME});
+        features12.bufferDeviceAddress = VK_TRUE;
+        accel = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ACCELERATION_STRUCTURE_FEATURES_KHR, &ray};
+        accel.accelerationStructure = VK_TRUE;
+        features12.pNext = &accel;
+    }
+    di.enabledExtensionCount = uint32_t(deviceExt.size());
+    di.ppEnabledExtensionNames = deviceExt.data();
     di.pEnabledFeatures = &core;
     di.queueCreateInfoCount = 1;
     di.pQueueCreateInfos = &qi;
     check(vkCreateDevice(physical, &di, nullptr, &device));
     vkGetDeviceQueue(device, family, 0, &queue);
+    if (qi.queueCount > 1)
+        vkGetDeviceQueue(device, family, 1, &background);
     VkCommandPoolCreateInfo pi{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO};
     pi.queueFamilyIndex = family;
     check(vkCreateCommandPool(device, &pi, nullptr, &pool));
@@ -247,9 +283,11 @@ void Gpu::wait() {
     check(vkWaitForFences(device, 1, &fence, VK_TRUE, UINT64_MAX));
     if (timing) {
         uint64_t ticks[Stages + 2];
-        check(vkGetQueryPoolResults(device, queries, 0, Stages + 2, sizeof ticks, ticks, sizeof(uint64_t),
+        const int first = graphicsOnly ? int(Stages) : 0;
+        check(vkGetQueryPoolResults(device, queries, first, Stages + 2 - first,
+                                    sizeof ticks - first * sizeof(uint64_t), ticks + first, sizeof(uint64_t),
                                     VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT));
-        for (int i = 0; i <= Stages; i++)
+        for (int i = first; i <= Stages; i++)
             (i == Stages ? drawMs : ms[i]) =
                 double(ticks[i + 1] - ticks[i]) * props.limits.timestampPeriod * 1e-6;
         timing = false;
@@ -367,7 +405,10 @@ std::vector<unsigned char> Gpu::read(VkImage image, VkImageLayout layout, uint32
     check(vkQueueWaitIdle(queue));
     return rb.fetch();
 }
-void Gpu::finish(const fs::path& screenshot) {
+void Gpu::finish(const fs::path& screenshot, VkSemaphore completion, uint64_t serial) {
+    graphicsOnly = completion != VK_NULL_HANDLE;
+    if (graphicsOnly)
+        stamp(Stages);
     ImGui::Render();
     auto image = buffers[index];
     transition(cmd, image, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
@@ -392,11 +433,21 @@ void Gpu::finish(const fs::path& screenshot) {
     transition(cmd, image, attachment.imageLayout, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR);
     check(vkEndCommandBuffer(cmd));
     check(vkResetFences(device, 1, &fence));
-    VkPipelineStageFlags stage = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
+    const VkSemaphore waits[] = {acquired, completion};
+    const VkPipelineStageFlags stages[] = {VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
+                                           VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT};
+    const uint64_t values[] = {0, serial};
+    VkTimelineSemaphoreSubmitInfo time{VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO};
+    time.waitSemaphoreValueCount = 2;
+    time.pWaitSemaphoreValues = values;
+    time.signalSemaphoreValueCount = 1;
+    time.pSignalSemaphoreValues = values;
     VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO};
-    si.waitSemaphoreCount = 1;
-    si.pWaitSemaphores = &acquired;
-    si.pWaitDstStageMask = &stage;
+    if (completion)
+        si.pNext = &time;
+    si.waitSemaphoreCount = completion ? 2 : 1;
+    si.pWaitSemaphores = waits;
+    si.pWaitDstStageMask = stages;
     si.commandBufferCount = 1;
     si.pCommandBuffers = &cmd;
     si.signalSemaphoreCount = 1;

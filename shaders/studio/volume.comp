@@ -1,0 +1,251 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+#include "solid.glsl"
+#include "atlas.glsl"
+#include "implicit.glsl"
+#if defined(PASS_renderGas) || defined(PASS_compositeGas)
+layout(local_size_x = 8, local_size_y = 8) in;
+#else
+layout(local_size_x = 256) in;
+#endif
+void emitSpark(uint i) {
+    if (!sparksOn || smokeOnly() || sceneID == Boil || sceneID == Candle)
+        return;
+    int j = int(gl_WorkGroupID.x);
+    uint virtualIndex = activePages[j];
+    ivec3 base = coord3(int(virtualIndex), brickN) * 8;
+    uint rng = i + uint(frameIndex * 217);
+    if (hash(float(rng)) > .012)
+        return;
+    ivec3 local = coord3(int(i % 256u) + (frameIndex % 2) * 256, 8);
+    vec3 p = worldPoint(base + local);
+    vec3 uv = atlasUV(p, false);
+    vec4 chem = textureLod(chemTex, uv, 0);
+    if (chem.y < .21 || hash3(p + vec3(elapsed)) > .004 * duration * 60. * pow(gasH * 2., 3.) *
+                                                       (sceneID == PoolFire  ? .42
+                                                        : sceneID == OilFire ? .045
+                                                                             : 1.))
+        return;
+    uint index = atomicAdd(state[kSparkCursor], 1u) % 65536u;
+    vec3 rnd = vec3(hash3(p), hash3(p.zxy + elapsed), hash3(p.yzx));
+    vec3 v = textureLod(velTex, uv, 0).xyz + (rnd - .5) * 27. + vec3(0, 16, 0);
+    embers[index] = Diffuse(vec4(p, .41 + 1.26 * rnd.y), vec4(v, .025 + .106 * rnd.x), vec4(rnd, 0));
+}
+void moveSpark(uint i) {
+    Diffuse b = embers[i];
+    if (b.pos.w <= 0.)
+        return;
+    vec3 p = b.pos.xyz;
+    vec3 v = b.vel.xyz;
+    float dt = duration;
+    v.y -= dt * 35.;
+    v = mix(v, sampleAtlas(velTex, p, false).xyz, 1. - exp(-2.6 * dt));
+    p += dt * v;
+    b.pos = vec4(p, p.y < .1 ? 0. : max(.0, b.pos.w - dt));
+    b.vel.xyz = v;
+    b.attr.w += dt;
+    embers[i] = b;
+    if (b.pos.w > 0.)
+        atomicAdd(state[kSparks], 1u);
+}
+void drawSpark(uint i) {
+    Diffuse b = embers[i];
+    if (b.pos.w <= 0.)
+        return;
+    vec3 r = b.pos.xyz - u.eye.xyz;
+    float z = dot(r, u.forward.xyz);
+    if (z < .2)
+        return;
+    vec2 center = screenUV(b.pos.xyz) * viewport;
+    vec2 trail = (screenUV(b.pos.xyz - .017 * b.vel.xyz) - screenUV(b.pos.xyz)) * viewport;
+    float radius = clamp(.5 * b.vel.w * viewport.y / (length(u.up.xyz) * z), .72, 4.);
+    float intensity = sat(b.pos.w * 2.) * (.35 + b.attr.x);
+    for (int j = 0; j < 6; j++) {
+        vec2 c = center + trail * (float(j) * .2);
+        for (int k = 0; k < 49; k++) {
+            ivec2 q = ivec2(c) + ivec2(k % 7, k / 7) - 3;
+            if (any(lessThan(q, ivec2(0))) || any(greaterThanEqual(q, viewport)))
+                continue;
+            if (length(r) > imageLoad(litSurface, q).a)
+                continue;
+            vec2 d = (vec2(q) + .5 - c) / radius;
+            atomicMax(sparks[pixel(q)], uint(8192. * exp(-dot(d, d)) * intensity * (1. - float(j) * .15)));
+        }
+    }
+}
+// Henyey-Greenstein normalized for illumination relative to isotropic scattering.
+float phaseHG(float c, float g) {
+    float t = max(.001, 1. + g * g - 2. * g * c);
+    return (1. - g * g) / (t * sqrt(t));
+}
+void integrate(ivec2 q, ivec2 cell) {
+    vec3 o = u.eye.xyz, d = primary(q);
+    vec4 scene = imageLoad(litSurface, q);
+    vec2 hit = boxHit(o, d, gasOrigin, gasOrigin + 96.);
+    float t = max(.0, hit.x), end = min(hit.y, scene.a);
+    float jitter = blue(q).x;
+    float alpha = 1., depth = 0., total = 0., heat = 0.;
+    vec3 sum = vec3(0);
+    float phase = phaseHG(dot(d, u.sun.xyz), u.volume.y);
+    float h = max(.43, gasH * (u.sizes.x > 2000 ? .98 : 1.16));
+    for (int k = 0; k < 540 && t < end && alpha > .004; k++) {
+        vec3 p = o + d * t;
+        vec3 uv = atlasUV(p, false);
+        if (uv.x < 0. || pages[virtualPage(ivec3((p - gasOrigin) / gasH))].w == 0u) {
+            vec3 fine = (p - gasOrigin) / (gasH * 8.);
+            vec3 delta = (floor(fine) + step(vec3(0), d) - fine) * rcp(d);
+            t += max(.1 * h, min(delta.x, min(delta.y, delta.z)) * gasH * 8. + .002);
+            continue;
+        }
+        vec4 s = textureLod(gasTex, uv, 0);
+        float dens = max(s.x, s.w);
+        float importance = max(dens, s.y);
+        float ds = min(end - t, h * mix(1.94, .73, smoothstep(.0001, .052, importance)));
+        t += ds;
+        if (importance < .001 && s.z < .0005)
+            continue;
+        vec3 pos = p + d * ds * jitter;
+        vec3 warp = importance > .008 ? detailCurl(pos) * min(.54, importance * .32) : vec3(0);
+        uv = atlasUV(pos + warp, false);
+        if (uv.x < 0.)
+            continue;
+        s = textureLod(gasTex, uv, 0);
+        vec4 chem = smokeOnly() ? vec4(0) : textureLod(chemTex, uv, 0);
+        vec3 lightingUV = lightUV(uv);
+        vec4 light = textureLod(lightTex, lightingUV, 0);
+        vec3 indirect = multiLight ? textureLod(bounceTex, lightingUV, 0).xyz : vec3(0);
+        float soot = s.x * .64, steam = chem.z * .16 + s.w * .015;
+        float sigma = (soot + steam) * u.volume.x;
+        vec3 emission = incandescence(s, chem);
+        if (chem.y > .01 && sceneID != Candle) {
+            float ripple = noise(.59 * pos - vec3(.15, 7., 0) * elapsed);
+            emission *= mix(.52, 1.55, smoothstep(.13, .81, ripple));
+        }
+        vec3 albedo = mix(smokeOnly() ? vec3(.79, .84, .94) : vec3(.255, .215, .199), vec3(.88, .93, .985),
+                          steam / max(.00001, soot + steam));
+        vec3 ambient = vec3(.065, .091, .14) * u.sunColor.w;
+        vec3 scatter = albedo * (ambient + .24 * phase * light.w * u.sunColor.rgb + .37 * light.rgb + indirect);
+        if (u.options.y >= 8 && u.options.y <= 12) {
+            float v = u.options.y == 8    ? s.x
+                      : u.options.y == 9  ? s.y
+                      : u.options.y == 10 ? chem.x
+                      : u.options.y == 11 ? chem.y
+                                          : s.w;
+            sigma = .51 * v;
+            emission = vec3(0);
+            scatter = u.options.y == 9    ? mix(vec3(.18, .06, .8), vec3(1.8, .22, .01), sat(.48 * s.y))
+                      : u.options.y == 11 ? vec3(1.4, .33, .025)
+                                          : vec3(.12, .76, 1.);
+        }
+        float trans = exp(-sigma * ds);
+        float weight = alpha * (1. - trans + min(1., lum(emission) * ds));
+        sum += alpha * ((1. - trans) * scatter + sqrt(trans) * emission * ds);
+        depth += t * weight;
+        total += weight;
+        heat += s.y * ds * alpha;
+        alpha *= trans;
+    }
+    float distance = total > .06 ? depth / total : scene.a;
+    imageStore(volumeColor, cell, vec4(sum, alpha));
+    imageStore(volumeMeta, cell, vec4(distance, heat, scene.a, total));
+}
+ivec2 phaseOffset() {
+    int s = u.volumeView.z;
+    return enabled(1) ? ivec2(frameIndex % s, (frameIndex / s) % s) : ivec2(s / 2);
+}
+void composite(ivec2 q) {
+    vec3 o = u.eye.xyz, d = primary(q);
+    vec4 scene = imageLoad(litSurface, q);
+    vec4 result = vec4(0);
+    float wsum = 0., depth = 0., heat = 0., total = 0.;
+    vec2 pos = vec2(q - phaseOffset()) / float(u.volumeView.z);
+    ivec2 lo = ivec2(floor(pos));
+    // Bilateral upsampling rejects samples behind nearer opaque surfaces.
+    // Keep colour premultiplied and interpolate transmittance independently.
+    for (int j = 0; j < (u.volumeView.z == 1 ? 1 : 4); j++) {
+        ivec2 off = ivec2(j & 1, j >> 1);
+        ivec2 p = clamp(lo + off, ivec2(0), u.volumeView.xy - 1);
+        vec4 meta = imageLoad(volumeMeta, p);
+        vec2 basis = mix(1. - fract(pos), fract(pos), vec2(off));
+        float weight = basis.x * basis.y / (1. + sq((scene.a - meta.z) * .26));
+        if (meta.x > scene.a + 1. && meta.z - meta.x > .2)
+            weight *= .005;
+        vec4 fog = imageLoad(volumeColor, p);
+        result += weight * fog;
+        heat += weight * meta.y;
+        depth += weight * meta.x * meta.w;
+        total += weight * meta.w;
+        wsum += weight;
+    }
+    float visibility = 1. / max(.000001, wsum);
+    heat *= visibility;
+    vec3 sum = result.rgb * visibility;
+    float alpha = wsum < .000001 ? 1. : result.w * visibility;
+    float distance = total * visibility > .06 ? min(depth / max(.000001, total), scene.a) : scene.a;
+    vec3 background = scene.rgb;
+    if (heat > .01 && u.options.y == 0) {
+        vec2 offset =
+            vec2(sin(.073 * q.y + elapsed * 6.), cos(.092 * q.x - elapsed * 7.)) * min(3.6, .11 * heat);
+        vec2 uv = clamp(vec2(q) + .5 + offset, vec2(.5), vec2(viewport) - .5) / textureSize(litTex, 0);
+        background = textureLod(litTex, uv, 0).rgb;
+    }
+    if (scene.a < 500. && !smokeOnly()) {
+        vec3 p = o + d * scene.a;
+        vec3 offset = p - fuelCenter();
+        vec3 nearby = incidentLight(p + vec3(0, 2., 0));
+        float incident = 0.;
+        for (int i = 0; i < 4; i++) {
+            vec3 sampleP = fuelCenter() + vec3(5. * sin(i * 1.7), 2. + float(i), 4. * cos(i * 1.7));
+            incident += sampleAtlas(chemTex, sampleP, false).y;
+        }
+        vec3 lit = background *
+                   (.18 * nearby.rgb + vec3(1., .23, .035) * incident * 105. / (68. + dot(offset, offset)));
+        if (sceneID == Candle)
+            lit += background * vec3(1, .33, .05) * sampleAtlas(chemTex, fuelCenter(), false).y * 58. /
+                   (27. + dot(offset, offset));
+        background += lit + vec3(1., .21, .029) * .53 * incident / (22. + dot(offset, offset));
+    }
+    if (u.options.y >= 8 && u.options.y <= 12)
+        background *= .15;
+    vec3 color = alpha * background + sum;
+    if (u.options.y == 13)
+        color = background;
+    if (u.options.y == 14) {
+        vec3 uv = (o + d * scene.a) / TANK;
+        vec4 bed = textureLod(thermalTex, uv, 0);
+        vec2 film = textureLod(filmTex, uv, 0).xy;
+        color = vec3(bed.w * 4., bed.y * .42, max(film.y, bed.z));
+    }
+    if (u.options.y == 15) {
+        vec3 uv = (o + d * scene.a) / TANK;
+        vec3 samplePoint = uv;
+        float flux = 0., film = 0.;
+        for (int j = 0; j < 40; j++) {
+            samplePoint.y = float(j) / 40.;
+            flux += textureLod(phaseTex, samplePoint, 0).x;
+            film += textureLod(filmTex, samplePoint, 0).x;
+        }
+        color = vec3(flux * .6, film, film * 5.);
+    }
+    if (sparksOn && u.options.y == 0)
+        color += vec3(1., .22, .012) * float(sparks[pixel(q)]) / 1450.;
+    imageStore(radiance, q, vec4(min(color, vec3(250)), distance));
+}
+void main() {
+#ifdef PASS_renderGas
+    ivec2 cell = ivec2(gl_GlobalInvocationID.xy);
+    if (all(lessThan(cell, u.volumeView.xy)))
+        integrate(min(viewport - 1, cell * u.volumeView.z + phaseOffset()), cell);
+#elif defined(PASS_compositeGas)
+    ivec2 q = ivec2(gl_GlobalInvocationID.xy);
+    if (all(lessThan(q, viewport)))
+        composite(q);
+#elif defined(PASS_emitSparks)
+    emitSpark(gl_GlobalInvocationID.x);
+#elif defined(PASS_moveSparks)
+    moveSpark(gl_GlobalInvocationID.x);
+#else
+    drawSpark(gl_GlobalInvocationID.x);
+#endif
+}

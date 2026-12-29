@@ -1,0 +1,561 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+#include "solid.glsl"
+#include "atlas.glsl"
+#if defined(PASS_shiftPages) || defined(PASS_activate) || defined(PASS_packPages) || defined(PASS_waveLimit)
+layout(local_size_x = 128) in;
+#else
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 4) in;
+#endif
+const vec3 zero = vec3(0);
+vec3 potential(ivec3 p) {
+    vec3 q = vec3(p & 63);
+    return vec3(hash3(q + 15.), hash3(q.yzx + 3.), hash3(q.zxy + 7.)) - .5;
+}
+vec3 band(ivec3 p) {
+    // One undecimated wavelet band. Remove the low-pass prediction then
+    // take a centred curl of the three potential components.
+    vec3 smoothV = potential(p) * .5;
+    for (int j = 0; j < 3; j++) {
+        ivec3 a = ivec3(0);
+        a[j] = 1;
+        smoothV += (potential(p - a) + potential(p + a)) / 12.;
+    }
+    return potential(p) - smoothV;
+}
+void noiseTile(ivec3 p) {
+    vec3 x = band(p + X) - band(p - X), y = band(p + Y) - band(p - Y), z = band(p + Z) - band(p - Z);
+    vec3 v = vec3(y.z - z.y, z.x - x.z, x.y - y.x) * 2.5;
+    imageStore(turbulence, p, vec4(v, length(v)));
+}
+bool required(ivec3 b) {
+    vec3 p = worldPoint(b * 8 + ivec3(4));
+    vec3 diff = abs(p - fuelCenter());
+    if (fuelOn && sceneID != Boil && sceneID != OilFire &&
+        (smokeOnly() || sceneID == Candle || sceneID == Torch
+             ? length(diff) < 9. + 9. * gasH
+             : all(lessThan(diff, vec3(23, 12, 23) + 9. * gasH))))
+        return true;
+    if (u.pointer.w > 0. && distance(p, u.pointer.xyz) < 13. + 10. * gasH)
+        return true;
+    // Only an active brick and its neighbours enter the next dispatch.
+    for (int i = 0; i < 27; i++) {
+        ivec3 q = b + ivec3(i % 3, i / 3 % 3, i / 9) - 1;
+        if (!validPage(q))
+            continue;
+        int neighbour = flatten(q, brickN);
+        if ((pages[neighbour].z & (1u << uint(26 - i))) != 0u)
+            return true;
+        if (hasWater && phasePages[neighbour] != 0u)
+            return true;
+    }
+    return false;
+}
+bool overlapsPrevious(ivec3 b) {
+    int prior = u.features.y / 8;
+    ivec3 lo = b * prior / brickN;
+    ivec3 hi = ((b + 1) * prior + brickN - 1) / brickN;
+    for (int z = lo.z; z < hi.z; z++)
+        for (int y = lo.y; y < hi.y; y++)
+            for (int x = lo.x; x < hi.x; x++) {
+                if (pages[flatten(ivec3(x, y, z), prior)].x != 0u)
+                    return true;
+            }
+    return false;
+}
+void allocatePage(int i, bool core) {
+    ivec3 b = coord3(i, brickN);
+    bool essential = pages[i].z != 0u || (hasWater && phasePages[i] != 0u) ||
+                     (fuelOn && sceneID != Boil && sceneID != OilFire &&
+                      length(worldPoint(b * 8 + ivec3(4)) - fuelCenter()) < 8. + 8. * gasH);
+    if (pc.work.y == 0 && gasN != u.features.y) {
+        if (!core || !(overlapsPrevious(b) || (hasWater && phasePages[i] != 0u) ||
+                       (fuelOn && distance(worldPoint(b * 8 + ivec3(4)), fuelCenter()) < 15.)))
+            return;
+    } else if (essential != core || (!core && !required(b)))
+        return;
+    uint j = atomicAdd(state[kBricksX], 1u);
+    if (j >= uint(atlasN * atlasN * atlasN)) {
+        atomicAdd(state[kDropped], 1u);
+        return;
+    }
+    activePages[j] = uint(i);
+    pages[i].y = j + 1u;
+}
+bool blocked(vec3 p) {
+    if (p.y < 0.)
+        return true;
+    if (any(lessThan(p, zero)) || any(greaterThanEqual(p, TANK)))
+        return false;
+    return textureLod(solidTex, p / TANK, 0).x < -.05;
+}
+void pad(ivec3 origin, ivec3 localOrigin, int j) {
+#if defined(PASS_padLight) || defined(PASS_padBounce)
+    int rate = lightRate();
+    int width = 8 / rate + 2;
+    if (j >= width * width * width)
+        return;
+    ivec3 i = coord3(j, width);
+    if (all(greaterThan(i, ivec3(0))) && all(lessThan(i, ivec3(width - 1))))
+        return;
+    ivec3 q = lightAddress(addressOf(origin + rate * (i - 1)));
+    ivec3 dst = (localOrigin / 10) * width + i;
+#else
+    ivec3 i = coord3(j, 10);
+    if (all(greaterThan(i, ivec3(0))) && all(lessThan(i, ivec3(9))))
+        return;
+    ivec3 q = addressOf(origin + i - 1);
+    ivec3 dst = localOrigin + i;
+#endif
+    bool missing = q.x < 0;
+#ifdef PASS_padPredict
+    imageStore(gasB, dst, missing ? vec4(0) : imageLoad(gasB, q));
+    imageStore(chemB, dst, missing ? vec4(0) : imageLoad(chemB, q));
+    imageStore(velB, dst, missing ? vec4(0) : imageLoad(velB, q));
+#elif defined(PASS_padGas)
+    imageStore(gasA, dst, missing ? vec4(0) : imageLoad(gasA, q));
+    imageStore(chemA, dst, missing ? vec4(0) : imageLoad(chemA, q));
+    imageStore(velA, dst, missing ? vec4(0) : imageLoad(velA, q));
+#elif defined(PASS_padLight)
+    imageStore(lighting, dst, missing ? vec4(0) : imageLoad(lighting, q));
+#elif defined(PASS_padBounce)
+    imageStore(bounce, dst, missing ? vec4(0) : imageLoad(bounce, q));
+#endif
+}
+vec3 traceBack(vec3 p) {
+    vec3 v = sampleAtlas(velTex, p, true).xyz;
+    int count = clamp(int(ceil(length(v) * duration / (gasH * 2.8))), 1, 6);
+    float h = duration / float(count);
+    for (int i = 0; i < count; i++) {
+        p -= h * sampleAtlas(velTex, p - .5 * h * v, true).xyz;
+        if (i + 1 < count)
+            v = sampleAtlas(velTex, p, true).xyz;
+    }
+    return p;
+}
+void advect(ivec3 c, ivec3 slot) {
+    vec3 p = worldPoint(c);
+    vec3 uv = atlasUV(traceBack(p), true);
+    bool empty = uv.x < 0. || blocked(p);
+    vec4 vel = empty ? vec4(0) : textureLod(velTex, uv, 0);
+    imageStore(velB, slot, vec4(vel.xyz, blocked(p) ? 1. : 0.));
+    imageStore(gasB, slot, empty ? vec4(0) : textureLod(gasTex, uv, 0));
+    imageStore(chemB, slot, empty ? vec4(0) : textureLod(chemTex, uv, 0));
+}
+void curlGas(ivec3 slot) {
+    vec3 a = imageLoad(velB, slot + X).xyz - imageLoad(velB, slot - X).xyz;
+    vec3 b = imageLoad(velB, slot + Y).xyz - imageLoad(velB, slot - Y).xyz;
+    vec3 d = imageLoad(velB, slot + Z).xyz - imageLoad(velB, slot - Z).xyz;
+    vec3 v = .5 * vec3(b.z - d.y, d.x - a.z, a.y - b.x);
+    imageStore(curlMap, slot, vec4(v, length(v)));
+}
+vec4 correct(sampler3D original, sampler3D predicted, vec3 from, vec3 to, vec3 p, vec4 value) {
+    if (from.x < 0. || (pc.work.y == 0 && u.features.y != gasN))
+        return value;
+    vec4 diff = sampleAtlas(original, p, true) - sampleAtlas(predicted, to, false);
+    vec4 lo = vec4(1e6), hi = vec4(-1e6);
+    ivec3 start = ivec3(floor(from * float(10 * atlasN) - .5));
+    for (int j = 0; j < 8; j++) {
+        vec4 v = texelFetch(original, start + (ivec3(j, j >> 1, j >> 2) & 1), 0);
+        lo = min(lo, v);
+        hi = max(hi, v);
+    }
+    return clamp(value + .5 * diff, lo, hi);
+}
+vec4 curlAt(ivec3 c) {
+    ivec3 slot = addressOf(c);
+    return slot.x < 0 ? vec4(0) : imageLoad(curlMap, slot);
+}
+vec3 confine(ivec3 c, int scale, vec3 vort) {
+    vec3 d = vec3(curlAt(c + X * scale).w - curlAt(c - X * scale).w,
+                  curlAt(c + Y * scale).w - curlAt(c - Y * scale).w,
+                  curlAt(c + Z * scale).w - curlAt(c - Z * scale).w);
+    return cross(norm(d), vort);
+}
+// Correction must finish reading the previous atlas everywhere before
+// projectGas commits the new fields. Use the light cache as scratch.
+void reactGas(ivec3 c, ivec3 slot, vec4 s, vec4 chem, vec4 flow);
+void correctGas(ivec3 c, ivec3 slot) {
+    vec3 p = worldPoint(c);
+    vec4 vel = imageLoad(velB, slot);
+    vec3 from = atlasUV(traceBack(p), true), to = p + duration * vel.xyz;
+    vec4 s = correct(gasTex, predictGas, from, to, p, imageLoad(gasB, slot));
+    vec4 chem = smokeOnly() ? vec4(0) : correct(chemTex, predictChem, from, to, p, imageLoad(chemB, slot));
+    vec3 v = correct(velTex, predictVel, from, to, p, vel).xyz;
+    vec4 w = imageLoad(curlMap, slot);
+    float strength = smoothstep(.001, .12, max(s.x + s.w, s.y));
+    if (strength > 0.) {
+        vec3 flow = confine(c, 1, w.xyz) + .43 * confine(c, 3, w.xyz);
+        v += duration * strength * (u.phase.x * flow + detailCurl(p) * u.volume.w * min(1., .12 + .34 * w.w));
+    }
+    float heat = 0.;
+    for (int j = 0; j < 6; j++) {
+        ivec3 d = slot;
+        d[j / 2] += 1 - 2 * (j % 2);
+        heat += imageLoad(gasB, d).y;
+    }
+    s.y = mix(s.y, heat / 6., min(.5, duration * 6. * u.wind.z));
+    if (u.wind.y > 0.)
+        s.x = mix(s.x, imageLoad(gasB, slot + Y).x, sat(u.wind.y * duration / gasH));
+    reactGas(c, slot, max(s, vec4(0)), max(chem, vec4(0)), vec4(v, vel.w));
+}
+void reactGas(ivec3 c, ivec3 slot, vec4 s, vec4 chem, vec4 flow) {
+    vec3 p = worldPoint(c);
+    float dt = duration;
+    float outflow = openTop ? smoothstep(82., 96., p.y) : 0.;
+    vec3 wall = min(p - gasOrigin, gasOrigin + 96. - p);
+    outflow += openTop ? 1. - smoothstep(.0, 9., min(wall.x, wall.z)) : 0.;
+    s *= exp(-dt * (vec4(.55, 1.16, .4, .38) + outflow * 11.));
+    float src = fuelOn ? burnerWeight(p) * u.fire.x : 0.;
+    float brush = u.pointer.w > 0. && !hasWater ? gaussian((p - u.pointer.xyz) / 5.) : 0.;
+    float oxygen = oxygenOn ? max(0., u.fire.z - chem.x) : 0.;
+    float reaction = 0.;
+    float wet = 0.;
+    if (hasWater) {
+        vec3 transferPoint = sceneID == OilFire ? p - Y * (1.25 * dx) : p;
+        vec4 liquid = textureLod(phaseTex, transferPoint / TANK, 0);
+        float inTank = all(greaterThanEqual(p, zero)) && all(lessThan(p, TANK)) ? 1. : 0.;
+        wet = sat(liquid.w) * inTank;
+        s.w += liquid.x * dt * inTank;
+        s.y = max(0., s.y - liquid.y * dt * inTank);
+        s.y = mix(s.y, .68, 1. - exp(-liquid.x * dt * inTank * .4));
+        flow.xyz += textureLod(kickTex, p / TANK, 0).xyz * dt * inTank;
+        if (sceneID == OilFire) {
+            src = transferPoint.y >= 0. ? liquid.z * inTank : 0.;
+            s.z += src * dt;
+        } else
+            src *= 1. - wet;
+    }
+    if (woodFire()) {
+        vec4 bed = textureLod(thermalTex, p / TANK, 0);
+        if (bed.x > 0.) {
+            float dry = 1. - smoothstep(.055, .38, bed.z);
+            src *= dry * (1. - bed.w);
+            s.y = max(s.y, bed.y * dry);
+            s.y *= exp(-dt * bed.z * 5.);
+            wet = max(wet, 1. - dry);
+        }
+    }
+    if (smokeOnly()) {
+        s.xy = mix(s.xy, vec2(1.14 + .36 * sin(elapsed * 6.), sceneID == Wake ? .22 : 1.34),
+                   1. - exp(-36. * dt * (src + brush)));
+    } else {
+        float feed = src + brush;
+        if (sceneID != OilFire)
+            s.z += max(0., 1. - s.z) * (1. - exp(-32. * feed * dt));
+        if ((fuelOn && enabled(64)) || brush > 0.)
+            s.y =
+                max(s.y, (sceneID == OilFire ? 1.64 : .98) * smoothstep(.06, .32, feed) * (1. - wet) * oxygen);
+        float activation = smoothstep(.48, .78, s.y) * sat(oxygen * 2.3) * exp(-.56 * s.w) * (1. - wet);
+        float burnt = min(oxygen / .29, s.z * (1. - exp(-dt * u.fire.y * activation)));
+        s.z -= burnt;
+        float reburn = min(max(0., oxygen - burnt * .29) / .25,
+                           s.x * (1. - exp(-dt * 2.6 * activation * smoothstep(1.6, 2.3, s.y))));
+        s.x = clamp(s.x + u.fire.w * burnt - reburn, 0., 3.);
+        s.y = clamp(s.y + 2.45 * burnt + 1.8 * reburn, 0., 4.);
+        chem.x = clamp(chem.x + .29 * burnt + .25 * reburn, 0., 1.) * exp(-dt * (.84 + outflow * 9.));
+        reaction = (burnt + reburn) / max(dt, 1e-5);
+    }
+    if (hasWater && enabled(16) && s.w > 0. && domain(c) && flow.w < .5) {
+        ivec3 liquidCell = ivec3(floor(p / dx));
+        if (validCell(liquidCell)) {
+            float wallDistance = staticDistance(liquidCell);
+            float cold = 1. - smoothstep(.16, .61, s.y);
+            float area = wallDistance < 2. ? 1. : .09 * smoothstep(24., 51., p.y);
+            if (sceneID == Boil)
+                area = wallDistance < 2. * dx && p.y > 38. ? 6. : 0.;
+            float amount = s.w * (1. - exp(-dt * u.climate.y * area * cold));
+            float voxelVolume = gasH * gasH * gasH;
+            uint fixedMass = uint(amount * voxelVolume * 65536.);
+            if (fixedMass > 0u) {
+                float change = float(fixedMass) / (65536. * voxelVolume);
+                atomicAdd(depositMass[linearCell(liquidCell)], int(fixedMass));
+                atomicAdd(state[kCondensed], fixedMass);
+                s.w = max(0., s.w - change);
+                s.y += change * u.climate.w / 1.2;
+            }
+        }
+    }
+    chem.y = reaction;
+    chem.z = s.w * smoothstep(.12, .8, 1. - s.y);
+    chem.w = imageLoad(curlMap, slot).w;
+    vec3 v = flow.xyz * exp(-.28 * dt);
+    v += dt * (vec3(0, 39. * u.wind.w * s.y + 43. * min(s.w, 2.) - .65 * s.x, 0) + vec3(u.wind.x, 0, 0));
+    vec3 jet = vec3(5.7 * sin(elapsed * 7. + p.z), smokeOnly() ? 35. : 26. + 5. * cos(elapsed * 9. + p.z),
+                    5. * cos(elapsed * 5. + p.x));
+    if (sceneID == Torch) {
+        jet = vec3(86, 23, 0);
+        vec3 delta = p - fuelCenter();
+        float t = clamp(delta.x, 0., 42.);
+        float envelope = gaussian((delta - vec3(t, .27 * t, 0)) / vec3(9, 3. + .12 * t, 3. + .12 * t));
+        if (fuelOn)
+            v += jet * dt * 4. * envelope;
+    }
+    if (sceneID == Wake) {
+        jet = vec3(44, 1, 0);
+        // A sustained inflow outside the building boundary layers.
+        float freeStream = p.x < 14. ? 1. : .24;
+        v.x = mix(v.x, 1.65 * u.wind.x, 1. - exp(-dt * freeStream * 9.));
+    }
+    if (sceneID == Candle)
+        jet = vec3(.35, 7., 0);
+    if (sceneID == OilFire)
+        v.y += dt * 6. * min(3., src);
+    else
+        v = mix(v, jet, 1. - exp(-dt * 36. * src));
+    if (brush > 0.)
+        v += brush * clamp(u.impulse.xyz * 6., vec3(-12), vec3(12));
+    if (flow.w > .5) {
+        v = zero;
+        s = vec4(0);
+        chem = vec4(0);
+    }
+    v *= min(1., 92. / max(length(v), 1e-4));
+    imageStore(bounce, slot, s);
+    imageStore(chemTemp, slot, chem);
+    imageStore(lighting, slot, vec4(v, flow.w));
+    imageStore(gasP, slot, vec4(0));
+}
+vec4 gasVelocity(ivec3 c) {
+    ivec3 a = addressOf(c);
+    return a.x >= 0 ? imageLoad(lighting, a) : sceneID == Wake ? vec4(1.65 * u.wind.x, 0, 0, 0) : vec4(0);
+}
+float gasPressure(ivec3 c, bool alt, float self) {
+    if (!domain(c))
+        return openTop && c.y > 0 ? 0. : self;
+    ivec3 a = addressOf(c);
+    if (a.x < 0)
+        return 0.;
+    if (imageLoad(lighting, a).w > .5)
+        return self;
+    return alt ? imageLoad(gasTemp, a).x : imageLoad(gasP, a).x;
+}
+void velocityRHS(ivec3 c, ivec3 slot) {
+    vec3 value = imageLoad(lighting, slot).xyz;
+    vec3 low = vec3(gasVelocity(c - X).x, gasVelocity(c - Y).y, gasVelocity(c - Z).z);
+    float expand = imageLoad(chemTemp, slot).y * gasH * .43;
+    imageStore(velB, slot, vec4(value, dot(value - low, vec3(1)) - expand));
+}
+#ifdef PASS_pressureTile
+// Block red/black Gauss-Seidel. Exchange a one-cell Dirichlet halo
+// between sweeps. Within each brick both colours stay in shared memory.
+shared float values[1000];
+shared uint walls[1000];
+void loadPressure(int i, ivec3 local, ivec3 origin, ivec3 base, bool alt) {
+    bool interior = all(greaterThan(local, ivec3(0))) && all(lessThan(local, ivec3(9)));
+    ivec3 c = origin + local - 1;
+    ivec3 a = interior ? base + local : addressOf(c);
+    bool empty = a.x < 0;
+    bool blocked = empty ? (!domain(c) && (!openTop || c.y < 0)) : imageLoad(lighting, a).w > .5;
+    float v = 0.;
+    if (!blocked && !empty)
+        v = alt ? imageLoad(gasTemp, a).x : imageLoad(gasP, a).x;
+    values[i] = v;
+    walls[i] = uint(blocked);
+}
+float inverseDiagonal(int i) {
+    uint count = walls[i - 1] + walls[i + 1] + walls[i - 10] + walls[i + 10] + walls[i - 100] + walls[i + 100];
+    return walls[i] == 0u ? 1. / float(max(1, 6 - int(count))) : 0.;
+}
+float offDiagonal(int i) {
+    return values[i - 1] + values[i + 1] + values[i - 10] + values[i + 10] + values[i - 100] + values[i + 100];
+}
+void relaxTile(ivec3 origin, ivec3 base, int j) {
+    bool alt = pc.work.x != 0;
+    for (int i = j; i < 1000; i += 256)
+        loadPressure(i, coord3(i, 10), origin, base, alt);
+    barrier();
+    int y = (j >> 2) & 7, z = j >> 5;
+    int x = (j & 3) * 2;
+    ivec3 a = ivec3(x + ((y + z) & 1), y, z) + 1;
+    ivec3 b = ivec3(x + 1 - ((y + z) & 1), y, z) + 1;
+    int red = flatten(a, 10), black = flatten(b, 10);
+    float invA = inverseDiagonal(red), invB = inverseDiagonal(black);
+    float divA = imageLoad(velB, base + a).w, divB = imageLoad(velB, base + b).w;
+    for (int k = 0; k < 3; k++) {
+        values[red] = (offDiagonal(red) - divA) * invA;
+        barrier();
+        values[black] = (offDiagonal(black) - divB) * invB;
+        barrier();
+    }
+    if (alt) {
+        imageStore(gasP, base + a, vec4(values[red]));
+        imageStore(gasP, base + b, vec4(values[black]));
+    } else {
+        imageStore(gasTemp, base + a, vec4(values[red]));
+        imageStore(gasTemp, base + b, vec4(values[black]));
+    }
+}
+#endif
+shared uint requested, peakVelocity;
+void projectGas(ivec3 c, ivec3 slot) {
+    vec4 v = imageLoad(lighting, slot);
+    float p = imageLoad(gasP, slot).x;
+    v.xyz += p - vec3(gasPressure(c + X, false, p), gasPressure(c + Y, false, p), gasPressure(c + Z, false, p));
+    if (v.w > .5)
+        v.xyz = vec3(0);
+    else {
+        if (gasVelocity(c + X).w > .5)
+            v.x = 0.;
+        if (gasVelocity(c + Y).w > .5)
+            v.y = 0.;
+        if (gasVelocity(c + Z).w > .5)
+            v.z = 0.;
+    }
+    if (!openTop)
+        v.xyz *= vec3(lessThan(c, ivec3(gasN - 1)));
+    vec4 s = imageLoad(bounce, slot);
+    if (any(isnan(v)) || any(isinf(v)) || any(isnan(s)) || any(isinf(s)))
+        atomicAdd(state[kInvalid], 1u);
+    imageStore(velA, slot, v);
+    imageStore(gasA, slot, s);
+    imageStore(chemA, slot, imageLoad(chemTemp, slot));
+    if (max(max(s.x, s.w), max(s.y, s.z)) > (gasN >= 256 ? .006 : .0032)) {
+        // Bit (x+1) + 3*(y+1) + 9*(z+1) requests the neighbouring
+        // brick. Bound backtraces by local speed plus a stencil apron.
+        vec3 local = vec3(c & 7) + .5;
+        vec3 reach = vec3(2.) + min(vec3(6.), abs(v.xyz) * (duration / gasH));
+        uint mask = 0x7ffffffu;
+        if (local.x > reach.x)
+            mask &= ~0x1249249u;
+        if (local.y > reach.y)
+            mask &= ~0x1c0e07u;
+        if (local.z > reach.z)
+            mask &= ~0x1ffu;
+        if (8. - local.x > reach.x)
+            mask &= ~(0x1249249u << 2u);
+        if (8. - local.y > reach.y)
+            mask &= ~(0x1c0e07u << 6u);
+        if (8. - local.z > reach.z)
+            mask &= ~(0x1ffu << 18u);
+        atomicOr(requested, mask);
+        // High-speed backtraces can cross more than one brick. Reserve
+        // the advected destination and its stencil on the following step.
+        if (u.volumeView.w != 0 && dot(v.xyz, v.xyz) * sq(duration / gasH) > 36.) {
+            vec3 dst = vec3(c) + .5 + v.xyz * (duration / gasH);
+            ivec3 target = ivec3(floor(dst * .125));
+            if (validPage(target))
+                atomicOr(pages[flatten(target, brickN)].w, 0x7ffffffu);
+        }
+        atomicMax(peakVelocity, floatBitsToUint(length(v.xyz)));
+    }
+}
+#include "illumination.glsl"
+#ifdef PASS_reportGas
+shared vec4 measurements[768];
+void summarize(int page, ivec3 origin, ivec3 localOrigin, int j) {
+    vec4 totals = vec4(0), diagnostics = vec4(0), distribution = vec4(0);
+    for (int i = j; i < 512; i += 256) {
+        ivec3 k = coord3(i, 8), address = localOrigin + k + 1;
+        vec4 gas = imageLoad(gasA, address);
+        vec4 chem = imageLoad(chemA, address);
+        totals += gas;
+        vec3 p = worldPoint(origin + k);
+        diagnostics += vec4(chem.y, chem.x, gas.x * p.y, chem.z);
+        distribution += gas.x * vec4(p.x, float(p.x > 60.), float(p.y > 40.), float(blocked(p)));
+        if (any(isnan(gas)) || any(isinf(gas)) || any(lessThan(gas, vec4(-.0001))) || chem.x < 0. ||
+            chem.x > 1.)
+            atomicAdd(state[kInvalid], 1u);
+    }
+    measurements[j] = totals;
+    measurements[256 + j] = diagnostics;
+    measurements[512 + j] = distribution;
+    barrier();
+    for (int n = 128; n > 0; n >>= 1) {
+        if (j < n) {
+            measurements[j] += measurements[j + n];
+            measurements[j + 256] += measurements[j + n + 256];
+            measurements[j + 512] += measurements[j + n + 512];
+        }
+        barrier();
+    }
+    if (j == 0) {
+        reports[page * 3] = measurements[0];
+        reports[page * 3 + 1] = measurements[256];
+        reports[page * 3 + 2] = measurements[512];
+    }
+}
+#endif
+void main() {
+#if defined(PASS_shiftPages) || defined(PASS_activate) || defined(PASS_packPages) || defined(PASS_waveLimit)
+    int i = int(gl_GlobalInvocationID.x);
+#ifdef PASS_shiftPages
+    int width = pc.work.y == 0 ? max(brickN, u.features.y / 8) : brickN;
+    if (i >= width * width * width)
+        return;
+#else
+    if (i >= brickN * brickN * brickN)
+        return;
+#endif
+#ifdef PASS_shiftPages
+    pages[i] = uvec4(pages[i].y, 0, pages[i].w, 0);
+#elif defined(PASS_activate)
+    allocatePage(i, true);
+#elif defined(PASS_packPages)
+    allocatePage(i, false);
+#elif defined(PASS_waveLimit)
+    if (i == 0)
+        state[kBricksX] = min(state[kBricksX], uint(atlasN * atlasN * atlasN));
+#endif
+#elif defined(PASS_noiseTile)
+    noiseTile(ivec3(gl_GlobalInvocationID));
+#else
+    int index = int(gl_WorkGroupID.x);
+    uint brick = activePages[index];
+    ivec3 origin = coord3(int(brick), brickN) * 8;
+    ivec3 localOrigin = coord3(index, atlasN) * 10;
+    int j = int(gl_LocalInvocationIndex);
+#if defined(PASS_pressureTile)
+    relaxTile(origin, localOrigin, j);
+#elif defined(PASS_reportGas)
+    summarize(index, origin, localOrigin, j);
+#elif defined(PASS_padPredict) || defined(PASS_padGas) || defined(PASS_padLight) || defined(PASS_padBounce)
+    for (int k = j; k < 1000; k += 256)
+        pad(origin, localOrigin, k);
+#elif defined(PASS_illuminate) || defined(PASS_scatterLight)
+    int rate = lightRate();
+    int side = 8 / rate;
+    for (int k = j; k < side * side * side; k += 256) {
+        ivec3 local = coord3(k, side);
+        ivec3 c = origin + local * rate;
+        ivec3 slot = (localOrigin / 10) * (side + 2) + local + 1;
+#ifdef PASS_illuminate
+        illuminate(c, slot);
+#else
+        scatterLight(c, slot);
+#endif
+    }
+#else
+#ifdef PASS_projectGas
+    if (j == 0) {
+        requested = 0u;
+        peakVelocity = 0u;
+    }
+    barrier();
+#endif
+    for (int k = j; k < 512; k += 256) {
+        ivec3 local = coord3(k, 8);
+        ivec3 c = origin + local, slot = localOrigin + local + 1;
+#ifdef PASS_advection
+        advect(c, slot);
+#elif defined(PASS_curlGas)
+        curlGas(slot);
+#elif defined(PASS_correctGas)
+        correctGas(c, slot);
+#elif defined(PASS_velocityRHS)
+        velocityRHS(c, slot);
+#elif defined(PASS_projectGas)
+        projectGas(c, slot);
+#endif
+    }
+#ifdef PASS_projectGas
+    barrier();
+    if (j == 0 && requested != 0u) {
+        atomicOr(pages[brick].w, requested);
+        atomicMax(state[kGasSpeedBits], peakVelocity);
+    }
+#endif
+#endif
+#endif
+}

@@ -1,0 +1,574 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+#include "liquid.glsl"
+#include "multigrid.glsl"
+#if defined(PASS_trimParticles) || defined(PASS_rebalance) || defined(PASS_seedParticles) ||                   \
+    defined(PASS_buildLists) || defined(PASS_gather) || defined(PASS_spawn) || defined(PASS_deposit)
+layout(local_size_x = 256) in;
+#else
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 4) in;
+#endif
+#ifdef PASS_deposit
+shared int tileSum[343 * 10];
+shared uint firstParticle;
+#endif
+void addAt(ivec3 c, int channel, int val) {
+#ifdef PASS_deposit
+    ivec3 k = c - 4 * ivec3(gl_WorkGroupID) + 2;
+    atomicAdd(tileSum[10 * (k.x + 7 * (k.y + 7 * k.z)) + channel], val);
+#else
+    atomicAdd(acc[10 * linearCell(c) + channel], val);
+#endif
+}
+void transferLinear(Particle s) {
+    vec3 p = s.pos.xyz / dx;
+    ivec3 cell = ivec3(p);
+    addAt(cell, 8, 1);
+    addAt(cell, 9, int(round(s.pos.w * 4096.)));
+    for (int axis = 0; axis < 4; axis++) {
+        vec3 q = p - .5;
+        if (axis < 3)
+            q[axis] -= .5;
+        vec3 row = axis == 0 ? s.cx.xyz : axis == 1 ? s.cy.xyz : s.cz.xyz;
+        ivec3 origin = ivec3(floor(q));
+        vec3 f = fract(q);
+        for (int k = 0; k < 8; k++) {
+            ivec3 offset = ivec3(k, k >> 1, k >> 2) & 1;
+            ivec3 c = origin + offset;
+            if (!validCell(c))
+                continue;
+            vec3 w = mix(1. - f, f, vec3(offset));
+            int weight = int(round(w.x * w.y * w.z * s.pos.w * 4096.));
+            float v = s.vel[axis];
+            if (axis < 3 && u.sim.x == 1)
+                v += dot(row, vec3(offset) - f) * dx;
+            if (axis < 3 || hasGas)
+                addAt(c, axis, int(round(clamp(v, -220., 220.) * float(weight))));
+            addAt(c, axis + 4, weight);
+        }
+    }
+}
+void transferToGrid(Particle s) {
+    if (u.capacity.z != 0) {
+        transferLinear(s);
+        return;
+    }
+    vec3 p = s.pos.xyz / dx;
+    ivec3 cell = ivec3(p);
+    addAt(cell, 8, 1);
+    addAt(cell, 9, int(round(s.pos.w * 4096.)));
+    for (int axis = 0; axis < 4; axis++) {
+        vec3 samplePos = p - .5;
+        if (axis < 3)
+            samplePos[axis] -= .5;
+        vec3 row = axis == 0 ? s.cx.xyz : axis == 1 ? s.cy.xyz : s.cz.xyz;
+        ivec3 start = ivec3(floor(samplePos - .5));
+        for (int k = 0; k < 27; k++) {
+            ivec3 c = start + ivec3(k % 3, k / 3 % 3, k / 9);
+            if (!validCell(c))
+                continue;
+            vec3 r = vec3(c) - samplePos;
+            vec3 w = quadratic(r);
+            int weight = int(round(w.x * w.y * w.z * s.pos.w * 4096.));
+            if (weight == 0)
+                continue;
+            float v = s.vel[axis];
+            if (axis < 3 && u.sim.x == 1)
+                v += dot(row, r) * dx;
+            if (axis < 3 || hasGas)
+                addAt(c, axis, int(round(clamp(v, -220., 220.) * float(weight))));
+            addAt(c, axis + 4, weight);
+        }
+    }
+}
+void seed(uint i) {
+    vec3 rnd = randomVector(i) * 2. - 1.;
+    float scale = pow(1. / particleMass(), 1. / 3.);
+    uint sx = uint(round(scale * 64.)), sy = uint(round(scale * 128.));
+    vec3 p = vec3(i % sx, (i / sx) % sy, i / (sx * sy));
+    p = (p + .5 + rnd * .08) * .5 / scale;
+    float mass = particleMass();
+    vec3 v = vec3(0);
+    float temp = .12;
+    if (sceneID == Dam || sceneID == Breaker) {
+        float stretch = (sceneID == Dam ? 1.46 : 1.6) + .086 * sin(p.z * .27);
+        p.xy *= vec2(stretch, 1. / stretch);
+        if (sceneID == Breaker)
+            v.x = 32.;
+    } else {
+        uint width = uint(round(scale * 192.)), depth = uint(round(scale * 128.));
+        p = (vec3(i % width, i / (width * depth), (i / width) % depth) + .5 + rnd * .08) * .5 / scale;
+        if (sceneID == Crown) {
+            if (p.y > 11.) {
+                uint side = uint(round(40. * scale));
+                uint j = i - uint(ceil(22. * scale)) * width * depth;
+                if (j >= side * side * side) {
+                    mass = 0.;
+                    p = vec3(0);
+                } else {
+                    p = (vec3(j % side, j / side % side, j / (side * side)) + .5 + rnd * .08) * .5 / scale -
+                        10.;
+                    if (length(p) > 9.)
+                        mass = 0.;
+                    p += vec3(48, 56, 32);
+                    v.y = -39.;
+                }
+            }
+        }
+        if (sceneID == Tap || sceneID == Pour || sceneID == Quench)
+            mass = 0.;
+        if (sceneID == Falls && p.y > 7.)
+            mass = 0.;
+        if (sceneID == River && p.y > 9.)
+            mass = 0.;
+        if (sceneID == Wheel && p.y > 14.)
+            mass = 0.;
+        if (sceneID == Boil) {
+            temp = .87;
+            if (p.y > 13.)
+                mass = 0.;
+        }
+        if (sceneID == OilFire) {
+            if (p.y > 5. + 1.2 * sin(p.x * .09 + .22 * sin(p.z * .21)))
+                mass = 0.;
+            v.x = 5.5;
+        }
+        if (sceneID == Crate && p.y > 17.)
+            mass = 0.;
+        if (sceneID == Tank)
+            v.y = 6. * sin(p.x * .11) * smoothstep(12., 22., p.y);
+    }
+    if (mass > 0. && (any(greaterThanEqual(p, TANK)) || sceneSDF(p) < .14 * dx))
+        mass = 0.;
+    particles[i] = createParticle(p, v, mass, temp);
+}
+void makeLists(uint id) {
+    Particle s = particles[id];
+    if (s.pos.w > 0.) {
+        vec3 p = s.pos.xyz;
+        bool outlet = sceneID == River || sceneID == Wheel;
+        bool drain =
+            u.flags.z != 0 && continuous() && (outlet ? p.x > 92. : p.y < 3. && (p.x > 91. || p.z > 61.));
+        drain = drain ||
+                (u.flags.z != 0 && u.drain.w > 0. && p.y < u.drain.y && length(p.xz - u.drain.xz) < u.drain.w);
+        if (any(isnan(s.vel)) || any(isinf(s.vel)) || isinf(s.pos.w) || isnan(s.pos.w))
+            atomicAdd(state[kInvalid], 1u);
+        if (drain || any(isnan(p)) || any(isinf(p)) || any(lessThan(p, vec3(0))) ||
+            any(greaterThanEqual(p, TANK))) {
+            if (!drain)
+                atomicAdd(state[kInvalid], 1u);
+            atomicAdd(state[kOutflow], uint(s.pos.w * 128.));
+            particles[id].pos.w = 0.;
+            s.pos.w = 0.;
+        }
+    }
+    if (s.pos.w <= 0.) {
+        uint j = atomicAdd(state[kFree], 1u);
+        order[u.grid.w - 1 - j] = id;
+        return;
+    }
+    ivec3 c = ivec3(s.pos.xyz / dx);
+    int tile = tileID(c / 4);
+    uint item = atomicAdd(tileList[tile], 1u);
+    if (item < uint(tileCapacity))
+        tileList[cellCount() / 64 + tile * tileCapacity + item] = id;
+    else {
+        atomicAdd(state[kTileFallback], 1u);
+        // The overflow path remains conservative even for a packed jet.
+        uint j = atomicAdd(state[kLive], 1u);
+        order[j] = id;
+        if ((j & 255u) == 0u)
+            atomicAdd(state[kGatherX], 1u);
+        transferToGrid(s);
+    }
+}
+void normalizeGrid(ivec3 c) {
+    int start = linearCell(c) * 10;
+    vec4 mom = vec4(acc[start], acc[start + 1], acc[start + 2], acc[start + 3]);
+    vec4 weight = vec4(acc[start + 4], acc[start + 5], acc[start + 6], acc[start + 7]);
+    vec4 v = mom / max(weight, vec4(1.));
+    float rho = weight.w / (4096. * restMass());
+    float mass = acc[start + 9] / 4096.;
+    imageStore(rawMAC, c, vec4(v.xyz, rho));
+    imageStore(fluidData, c, vec4(mass, hasGas ? v.w : .12, float(acc[start + 8]), rho));
+}
+void forces(ivec3 c) {
+    vec3 v = linearForce(c), p = cellPosition(c);
+    float rho = density(c);
+    vec3 lap = linearForce(c + X) + linearForce(c - X) + linearForce(c + Y) + linearForce(c - Y) +
+               linearForce(c + Z) + linearForce(c - Z) - 6. * v;
+    v += min(.155, u.water.z * duration / (dx * dx)) * lap;
+    v *= exp(-duration * (.004 * length(v) + u.water.z * .019));
+    v.y -= duration * 156.96;
+    if (rho > .01 && rho < 1.25 && u.water.y > 0.) {
+        float k = .5 *
+                  (waterNormal(c + X).x - waterNormal(c - X).x + waterNormal(c + Y).y - waterNormal(c - Y).y +
+                   waterNormal(c + Z).z - waterNormal(c - Z).z) /
+                  dx;
+        vec3 gradient = vec3(density(c + X), density(c + Y), density(c + Z)) - rho;
+        v += clamp(k * gradient * u.water.y * duration * 54. / dx, vec3(-2), vec3(2));
+    }
+    if (hasGas && enabled(16)) {
+        float mass = imageLoad(fluidData, c).x;
+        vec3 kick = imageLoad(phaseForce, c).xyz;
+        if (mass > .02)
+            v -= clamp(kick * duration * 1.2 * dx * dx * dx / mass, vec3(-4), vec3(4));
+    }
+    if (u.pointer.w > 0.) {
+        vec3 r = p - u.pointer.xyz;
+        r -= u.forward.xyz * dot(r, u.forward.xyz);
+        v += exp(-dot(r, r) / 88.) *
+             (duration * vec3(0, 410, 0) + clamp(u.impulse.xyz * 5., vec3(-15), vec3(15)));
+    }
+    if (sceneID == Breaker)
+        v.x += duration * 68. * exp(-p.x * .15) * sin(3.7 * elapsed);
+    if (sceneID == River || sceneID == Wheel)
+        v.x += duration * 29.;
+    imageStore(forceMAC, c, vec4(boundaries(c, v), rho));
+}
+void divergence(ivec3 c) {
+    float solid = liquidSolid(c);
+    vec4 field = imageLoad(fluidData, c);
+    float phi = clamp(.5 - field.w, -1., 1.);
+    bool wet = field.x > .01 || field.w > .50;
+    if (wet)
+        phi = min(-.06, phi);
+    vec3 v = faceVelocity(c) - vec3(faceVelocity(c - X).x, faceVelocity(c - Y).y, faceVelocity(c - Z).z);
+    float d = v.x + v.y + v.z;
+    float source = min(12., max(field.w - 1.035, 0.) * min(26., .49 / max(.001, duration)) * dx);
+    float type = solid < 0. ? -1. : wet ? 1. : 0.;
+    imageStore(rhs0, c, vec4(d - source, phi, type, d));
+    if (type < .5)
+        imageStore(p0, c, vec4(0));
+}
+void project(ivec3 c) {
+    vec3 p = cellPosition(c);
+    vec3 velocity = faceVelocity(c) - pressureGradient(c);
+    velocity = boundaries(c, velocity);
+    float pressure = imageLoad(p0, c).x;
+    if (activeBody() && rhsAt(c, 0).z > .5) {
+        Body b = obstacles[0];
+        if (bodyDistance(p, b) < 1.9 * dx) {
+            for (int k = 0; k < 6; k++) {
+                vec3 d = vec3(0);
+                d[k / 2] = k % 2 == 0 ? 1. : -1.;
+                if (bodyDistance(p + d * dx, b) < 0.)
+                    bodyImpulse(p + .5 * d * dx, d * clamp(pressure, -120., 120.) * restMass());
+            }
+        }
+    }
+    imageStore(mac, c, vec4(velocity, density(c)));
+}
+// The linear basis has a position-dependent moment matrix. Evaluate its
+// exact derivative directly, avoiding a singular inverse at lattice nodes.
+void affineLinear(inout Particle s, vec3 p, out vec3 pic) {
+    for (int axis = 0; axis < 3; axis++) {
+        vec3 q = p / dx - .5;
+        q[axis] -= .5;
+        ivec3 origin = ivec3(floor(q));
+        vec3 f = fract(q);
+        vec4 sum = vec4(0);
+        for (int k = 0; k < 8; k++) {
+            ivec3 offset = ivec3(k, k >> 1, k >> 2) & 1;
+            ivec3 c = origin + offset;
+            vec3 w = mix(1. - f, f, vec3(offset));
+            float v = imageLoad(mac, clamp(c, ivec3(0), L - 1))[axis];
+            if (c[axis] < 0 || c[axis] >= L[axis] - 1)
+                v = 0.;
+            sum += v * vec4((2. * offset - 1.) * w.yzx * w.zxy, w.x * w.y * w.z);
+        }
+        pic[axis] = sum.w;
+        vec3 row = clamp(sum.xyz / dx, vec3(-90), vec3(90));
+        if (axis == 0)
+            s.cx.xyz = row;
+        else if (axis == 1)
+            s.cy.xyz = row;
+        else
+            s.cz.xyz = row;
+    }
+}
+void sampleAffine(inout Particle s, vec3 p, out vec3 pic) {
+    if (u.capacity.z != 0) {
+        affineLinear(s, p, pic);
+        return;
+    }
+    for (int axis = 0; axis < 3; axis++) {
+        vec3 q = p / dx - .5;
+        q[axis] -= .5;
+        ivec3 start = ivec3(floor(q - .5));
+        vec4 sum = vec4(0);
+        for (int i = 0; i < 27; i++) {
+            ivec3 c = start + ivec3(i % 3, i / 3 % 3, i / 9);
+            vec3 d = vec3(c) - q, w = quadratic(d);
+            float a = imageLoad(mac, clamp(c, ivec3(0), L - 1))[axis];
+            if (c[axis] < 0 || c[axis] >= L[axis] - 1)
+                a = 0.;
+            sum += w.x * w.y * w.z * a * vec4(d, 1);
+        }
+        pic[axis] = sum.w;
+        vec3 row = clamp(4. * sum.xyz / dx, vec3(-90), vec3(90));
+        if (axis == 0)
+            s.cx.xyz = row;
+        if (axis == 1)
+            s.cy.xyz = row;
+        if (axis == 2)
+            s.cz.xyz = row;
+    }
+}
+// The projected velocity is only constrained on wet faces. Extend the
+// last valid velocity along each material trajectory instead of sampling
+// stationary air when a fast particle crosses the free surface.
+vec3 trajectoryVelocity(vec3 p, vec3 previous) {
+    vec3 velocity = staggered(macTex, p);
+    float coverage = textureLod(macTex, p / TANK, 0).w;
+    return mix(previous, velocity, smoothstep(.04, .48, coverage));
+}
+shared uint blockSpeed;
+void gather(uint j) {
+    if (j >= state[kLive])
+        return;
+    uint id = order[j];
+    Particle s = particles[id];
+    vec3 p = s.pos.xyz;
+    if (hasGas && enabled(16) && pc.work.z == 0) {
+        int base = 4 * linearCell(ivec3(p / dx));
+        s.pos.w *= intBitsToFloat(exchange[base]);
+        s.vel.w = intBitsToFloat(exchange[base + 1]);
+    }
+    vec3 pic = staggered(macTex, p);
+    if (u.sim.x == 1)
+        sampleAffine(s, p, pic);
+    vec3 flip = s.vel.xyz + pic - staggered(rawTex, p);
+    vec3 v = u.sim.x == 1 ? pic : mix(pic, flip, u.water.w);
+    v *= min(1., 190. / max(.001, length(v)));
+    vec3 startVelocity = pic;
+    float h = duration / float(u.capacity.w);
+    for (int k = 0; k < u.capacity.w; k++) {
+        vec3 mid = p + .5 * h * startVelocity;
+        vec3 path = trajectoryVelocity(mid, startVelocity);
+        p += h * path * min(1., 190. / max(length(path), .01));
+        if (k + 1 < u.capacity.w) {
+            collide(p, v, .20 * dx, s.pos.w);
+            startVelocity = trajectoryVelocity(p, v);
+        }
+    }
+    if (u.flags.x != 0) {
+        // Measure compression in the same material cell that contributed
+        // to the grid. Its endpoint can already be several cells away.
+        vec3 source = s.pos.xyz;
+        float excess = max(fillAt(source) - 1.06, 0.);
+        if (excess > .001) {
+            vec3 g = vec3(fillAt(source + X * dx) - fillAt(source - X * dx),
+                          fillAt(source + Y * dx) - fillAt(source - Y * dx),
+                          fillAt(source + Z * dx) - fillAt(source - Z * dx));
+            p -= norm(g) * min(.5, excess * .17) * dx;
+            if (excess > .38)
+                p += dx * .41 * (2. * randomVector(id + uint(frameIndex) * 527u) - 1.) * sat(excess - .38);
+        }
+    }
+    vec3 before = v;
+    collide(p, v, .20 * dx, s.pos.w);
+    float collision = length(before - v);
+    s.pos.xyz = p;
+    s.vel.xyz = v;
+    s.cx.w = max(s.cx.w * exp(-duration * 2.), smoothstep(16., 60., max(collision, length(v - pic) * 2.)));
+    atomicMax(blockSpeed, floatBitsToUint(length(v)));
+    bool refine = s.pos.w > particleMass() * .75 && fillAt(p) < .38 && length(v) > 28. &&
+                  particleSeed(id + uint(frameIndex) * 5669u) < .045;
+    bool recover =
+        u.capacity.y != 0 && s.pos.w > particleMass() * 1.5 && particleSeed(id + uint(frameIndex) * 905u) < .12;
+    if (u.flags.x != 0 && !hasGas && !continuous() && state[kLive] < uint(u.capacity.x) &&
+        (refine || recover)) {
+        uint split = atomicAdd(state[kSplitCount], 1u);
+        if (split < min(min(state[kFree], uint(u.capacity.x) - state[kLive]), uint(u.grid.w / 128))) {
+            s.pos.w *= .5;
+            vec3 off = norm(randomVector(id) - .5) * .105 * dx;
+            Particle t = s;
+            t.pos.xyz = clamp(p + off, vec3(.2 * dx), TANK - .2 * dx);
+            s.pos.xyz = clamp(p - off, vec3(.2 * dx), TANK - .2 * dx);
+#ifdef PACKED
+            sortedParticles[u.grid.w - 1 - split] = t;
+#else
+            particles[order[u.grid.w - 1 - split]] = t;
+#endif
+        }
+    }
+#ifdef PACKED
+    sortedParticles[j] = s;
+#else
+    particles[id] = s;
+#endif
+}
+void spawn(uint index) {
+    if (!continuous() || u.flags.y == 0 || index >= state[kFree])
+        return;
+    int beam = int(index & 1u);
+    vec4 nozzle = beam == 0 ? u.emitter : u.emitter2;
+    if (nozzle.w <= 0.)
+        return;
+    float flowRate = (sceneID == Pour     ? 8400.
+                      : sceneID == Tap    ? 16700.
+                      : sceneID == Quench ? 36500.
+                      : sceneID == Falls  ? 20500.
+                                          : 38000.) *
+                     u.body.z;
+    if (float(index) >= duration * flowRate * 2. / particleMass())
+        return;
+    uint id = pc.work.y != 0 ? uint(u.grid.w) - 1u - index : order[u.grid.w - 1 - index];
+    vec3 rand = randomVector(id + 3923u * uint(frameIndex) + index);
+    float angle = rand.x * 6.283185;
+    vec3 offset = vec3(cos(angle), 0, sin(angle)) * sqrt(rand.y) * nozzle.w;
+    vec3 v = vec3(0, -(sceneID == Pour ? 24. : 51.), 0);
+    if (sceneID == Falls) {
+        v = vec3(0, -2, 31);
+        offset = vec3((rand.x * 2. - 1.) * nozzle.w, 5.1 * (rand.y - .5), 0);
+    }
+    if (sceneID == Quench) {
+        v = vec3(90, 6. + 3. * sin(elapsed * 5.), -28. + 13. * sin(elapsed * 3.));
+        offset = offset.yxz;
+    }
+    if (sceneID == Wheel || sceneID == River) {
+        v = vec3(49, 0, 0);
+        offset = offset.yxz;
+    }
+    vec3 p = nozzle.xyz + offset + v * (rand.z * duration);
+    if (any(lessThan(p, vec3(.3))) || any(greaterThan(p, TANK - .3)) || sceneSDF(p) < .15)
+        return;
+    particles[id] = createParticle(p, v, particleMass(), .12);
+    atomicAdd(state[kInflow], uint(particleMass() * 128.));
+}
+#ifdef PASS_rebalance
+// Gather has finished. Each original tile owns a disjoint set of particle
+// IDs. Pair two members of the same interior cell, leaving the air-water
+// interface and all emitters untouched. The next list build recycles IDs.
+shared uint candidates[128];
+void coarsen() {
+    ivec3 block = ivec3(gl_WorkGroupID);
+    int tile = tileID(block);
+    int base = cellCount() / 64 + tile * tileCapacity;
+    int count = min(tileCapacity, int(tileList[tile]));
+    if (count < 2)
+        return;
+    int lane = int(gl_LocalInvocationIndex);
+    if (lane < 128)
+        candidates[lane] = ~0u;
+    barrier();
+    for (int k = lane; k < count; k += 256) {
+        uint id = tileList[base + k];
+        Particle s = particles[id];
+        if (s.pos.w <= 0. || s.pos.w > 1.1 * particleMass() || s.cx.w > .1)
+            continue;
+        ivec3 c = ivec3(s.pos.xyz / dx);
+        if (any(notEqual(c / 4, block)))
+            continue;
+        vec4 f = imageLoad(fluidData, c);
+        if (f.w < .90 || f.z < 6. || staticDistance(c) < 1.2 * dx)
+            continue;
+        ivec3 b = c & 3;
+        int index = b.x + 4 * (b.y + 4 * b.z);
+        uint first = atomicCompSwap(candidates[index], ~0u, id);
+        if (first != ~0u)
+            atomicCompSwap(candidates[index + 64], ~0u, id);
+    }
+    barrier();
+    if (lane >= 64 || candidates[lane + 64] == ~0u)
+        return;
+    uint a = candidates[lane], b = candidates[lane + 64];
+    Particle x = particles[a], y = particles[b];
+    if (length(x.vel.xyz - y.vel.xyz) > 12. || length(x.pos.xyz - y.pos.xyz) > dx)
+        return;
+    uint limit = uint(u.capacity.x);
+    if (state[kLive] <= limit || atomicAdd(state[kMergeRequests], 1u) >= state[kLive] - limit)
+        return;
+    float mass = x.pos.w + y.pos.w;
+    float w = y.pos.w / mass;
+    x.pos = vec4(mix(x.pos.xyz, y.pos.xyz, w), mass);
+    x.vel = mix(x.vel, y.vel, w);
+    x.cx = mix(x.cx, y.cx, w);
+    x.cy = mix(x.cy, y.cy, w);
+    x.cz = mix(x.cz, y.cz, w);
+    particles[a] = x;
+    particles[b].pos.w = 0.;
+    atomicAdd(state[kMerges], 1u);
+}
+#endif
+
+void main() {
+    ivec3 c = ivec3(gl_GlobalInvocationID);
+    uint i = gl_GlobalInvocationID.x;
+#ifdef PASS_seedParticles
+    if (i < uint(u.grid.w))
+        seed(i);
+#elif defined(PASS_trimParticles)
+    uint room = uint(u.capacity.x) > state[kLive] ? uint(u.capacity.x) - state[kLive] : 0u;
+    uint children = min(min(state[kSplitCount], state[kFree]), min(uint(u.grid.w / 128), room));
+    if (i >= state[kLive] && i < uint(u.grid.w) - children)
+        particles[i].pos.w = 0.;
+#elif defined(PASS_buildLists)
+    if (i < uint(u.grid.w))
+        makeLists(i);
+#elif defined(PASS_rebalance)
+    coarsen();
+#elif defined(PASS_deposit)
+    int tile = tileID(ivec3(gl_WorkGroupID));
+    int count = min(tileCapacity, int(tileList[tile]));
+    if (count == 0)
+        return;
+    int j = int(gl_LocalInvocationIndex);
+    // The same contiguous range is used for grid-to-particle sampling.
+    // Only one counter reservation per occupied tile.
+    if (j == 0)
+        firstParticle = atomicAdd(state[kLive], uint(count));
+    for (int k = j; k < 3430; k += 256)
+        tileSum[k] = 0;
+    barrier();
+    for (int k = j; k < count; k += 256) {
+        uint id = tileList[cellCount() / 64 + tile * tileCapacity + k];
+        uint rank = firstParticle + uint(k);
+        order[rank] = id;
+        if (pc.work.y != 0)
+            tileList[cellCount() / 64 + tile * tileCapacity + k] = rank;
+        if ((rank & 255u) == 0u)
+            atomicAdd(state[kGatherX], 1u);
+        transferToGrid(particles[id]);
+    }
+    barrier();
+    ivec3 base = 4 * ivec3(gl_WorkGroupID) - 2;
+    for (int k = j; k < 3430; k += 256) {
+        int n = k / 10;
+        ivec3 cell = base + ivec3(n % 7, n / 7 % 7, n / 49);
+        if (validCell(cell) && tileSum[k] != 0)
+            atomicAdd(acc[10 * linearCell(cell) + k % 10], tileSum[k]);
+    }
+#elif defined(PASS_gather)
+    if (gl_LocalInvocationIndex == 0)
+        blockSpeed = 0u;
+    barrier();
+    gather(i);
+    barrier();
+    if (gl_LocalInvocationIndex == 0)
+        atomicMax(state[kMaxSpeedBits], blockSpeed);
+#elif defined(PASS_spawn)
+    spawn(i);
+#else
+    int level = pc.work.x;
+    if (any(greaterThanEqual(c, L >> level)))
+        return;
+#ifdef PASS_normalizeMass
+    normalizeGrid(c);
+#elif defined(PASS_force)
+    forces(c);
+#elif defined(PASS_divergence)
+    divergence(c);
+#elif defined(PASS_relax)
+    solve(c, level, pc.work.y != 0);
+#elif defined(PASS_restrictMG)
+    restrictResidual(c, level);
+#elif defined(PASS_prolongMG)
+    prolong(c, level);
+#elif defined(PASS_project)
+    project(c);
+#endif
+#endif
+}

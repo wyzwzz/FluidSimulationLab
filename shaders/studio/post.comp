@@ -1,0 +1,111 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+#ifdef PASS_resolve
+#include "atlas.glsl"
+#endif
+layout(local_size_x = 8, local_size_y = 8) in;
+vec3 aces(vec3 x) { return clamp((x * (2.51 * x + .03)) / (x * (2.43 * x + .59) + .14), 0., 1.); }
+vec4 history(vec2 uv, bool odd) { return odd ? textureLod(previousA, uv, 0) : textureLod(previousB, uv, 0); }
+void main() {
+    ivec2 q = ivec2(gl_GlobalInvocationID.xy);
+    bool odd = (frameIndex & 1) != 0;
+    if (any(greaterThanEqual(q, viewport)))
+        return;
+#ifdef PASS_resolve
+    vec4 now = imageLoad(radiance, q);
+    vec3 c = clamp(now.rgb, vec3(0), vec3(160));
+    if (any(isnan(c)) || any(isinf(c))) {
+        atomicAdd(state[kInvalid], 1);
+        c = vec3(0);
+    }
+    if (enabled(1) && u.sizes.w != 0) {
+        vec3 world = u.eye.xyz + primary(q) * now.a;
+        if (hasGas && now.a < imageLoad(litSurface, q).a - .18)
+            world -= sampleAtlas(velTex, world, false).xyz * u.white.w;
+        vec2 uv = projectPoint(world - u.oldEye.xyz, u.oldForward.xyz, u.oldRight.xyz, u.oldUp.xyz);
+        if (all(greaterThan(uv, vec2(0))) && all(lessThan(uv, vec2(1)))) {
+            vec4 prev = history(uv * vec2(u.oldRight.w, u.oldUp.w), odd);
+            vec3 lo = c, hi = c;
+            for (int i = 0; i < 4; i++) {
+                ivec2 k = i == 0 ? X.xy : i == 1 ? -X.xy : i == 2 ? Y.xy : -Y.xy;
+                vec3 sampleC = imageLoad(radiance, clamp(q + k, ivec2(0), viewport - 1)).rgb;
+                lo = min(lo, sampleC);
+                hi = max(hi, sampleC);
+            }
+            float trust = 1. - smoothstep(.35, 1.8, abs(prev.a - length(world - u.oldEye.xyz)) * .3);
+            vec3 pad = .022 + .10 * (hi - lo);
+            c = mix(c, clamp(prev.rgb, lo - pad, hi + pad), trust * u.exposure.w);
+        }
+    }
+    if (odd)
+        imageStore(historyB, q, vec4(c, now.a));
+    else
+        imageStore(historyA, q, vec4(c, now.a));
+    if (((q.x | q.y) & 7) == 0) {
+        float logL = clamp(log2(max(lum(c), .0001)), -12., 10.);
+        atomicAdd(state[kLogSum], uint((logL + 12.) * 1024.));
+        atomicAdd(state[kLumaSamples], 1);
+    }
+#elif defined(PASS_reduce)
+    if (any(notEqual(q, ivec2(0))))
+        return;
+    float average = float(state[kLogSum]) / (1024. * max(1., float(state[kLumaSamples]))) - 12.;
+    float prior = uintBitsToFloat(state[kExposureBits]);
+    float target =
+        enabled(2) ? clamp((envID == 2 ? .043 : .16) * exp2(-average), .32, envID == 2 ? 1.8 : 3.8) : 1.;
+    float adapted =
+        prior == 0. || !enabled(2) || u.sizes.w == 0 ? target : mix(prior, target, 1. - exp(-u.film.w * 2.6));
+    state[kExposureBits] = floatBitsToUint(adapted);
+    state[kLogSum] = 0;
+    state[kLumaSamples] = 0;
+#elif defined(PASS_bloom)
+    if (any(greaterThanEqual(q, viewport / 4)))
+        return;
+    vec3 glow = vec3(0);
+    for (int j = 0; j < 4; j++) {
+        vec2 uv = (4. * q + vec2(j % 2, j / 2) * 2. + 1.) / textureSize(previousA, 0);
+        vec3 c = history(uv, !odd).rgb;
+        glow += c * smoothstep(.65, 2.5, lum(c));
+    }
+    imageStore(glare, q, vec4(.25 * glow, 1));
+#elif defined(PASS_displayA) || defined(PASS_displayB)
+    ivec2 full = imageSize(outA);
+    vec2 st = (vec2(q) + .5) / vec2(viewport);
+    vec2 uv = st * vec2(viewport) / vec2(full);
+    vec3 c = history(uv, !odd).rgb;
+    if (enabled(4)) {
+        vec3 glow = vec3(0);
+        for (int i = 0; i < 16; i++) {
+            float angle = i * 2.399963;
+            vec2 offset = vec2(cos(angle), sin(angle)) * sq((i + .5) / 16.) * 56.;
+            glow += textureLod(glareTex, clamp(uv + offset / full, vec2(0), (viewport - 2.) / full), 0).rgb;
+        }
+        c += glow * u.exposure.y / 16.;
+    }
+    if (enabled(32)) {
+        vec4 surf = history(uv, !odd);
+        float blur = clamp(abs(1. - u.forward.w / max(surf.a, .5)) * u.up.w, 0., 10.);
+        vec3 b = vec3(0);
+        for (int j = 0; j < 8; j++) {
+            vec2 s = vec2(cos(j * 2.4), sin(j * 2.4)) * sqrt((j + .5) / 8.) * blur;
+            b += history(clamp(uv + s / full, vec2(0), (viewport - 1.) / full), !odd).rgb;
+        }
+        c = mix(c, b * .125, .76 * smoothstep(.2, 2., blur));
+    }
+    c *= u.exposure.x * uintBitsToFloat(state[kExposureBits]) * (1. - .54 * dot(st - .5, st - .5));
+    c = pow(aces(c), vec3(1. / 2.2));
+    c += (blue(q).x - .5) / 255.;
+    if (u.options.y == 1)
+        c = vec3(imageLoad(geometry, q).w / 280.);
+    if (u.options.y == 2)
+        c = imageLoad(geometry, q).xyz * .5 + .5;
+    if (u.options.y == 3)
+        c = vec3(textureLod(shadowTex, st, 0).r / 350.);
+#ifdef PASS_displayA
+    imageStore(outA, q, vec4(c, 1));
+#else
+    imageStore(outB, q, vec4(c, 1));
+#endif
+#endif
+}

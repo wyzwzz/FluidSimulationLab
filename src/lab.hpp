@@ -76,7 +76,8 @@ struct Gpu {
     VkPhysicalDeviceProperties props{};
     uint32_t family{};
     VkDevice device{};
-    VkQueue queue{};
+    VkQueue queue{}, background{};
+    bool rayQuery{}, budget{}, timeline{}, graphicsOnly{};
     VkSurfaceKHR surface{};
     VkSwapchainKHR swap{};
     VkExtent2D size{};
@@ -96,13 +97,13 @@ struct Gpu {
     Times ms{};
     double drawMs{};
 
-    void init(bool validation, bool automated, bool vsync);
+    void init(bool validation, bool automated, bool vsync, int width = 1240, int height = 900);
     void recreate();
     void releaseSwap();
     uint32_t memoryType(uint32_t mask, VkMemoryPropertyFlags flags) const;
     VkImageView makeView(VkImage image, VkFormat fmt, bool volume = false);
     bool begin();
-    void finish(const fs::path& screenshot = {});
+    void finish(const fs::path& screenshot = {}, VkSemaphore completion = {}, uint64_t serial = 0);
     void stamp(int slot);
     void wait();
     std::vector<unsigned char> read(VkImage image, VkImageLayout layout, uint32_t w, uint32_t h, uint32_t bytes,

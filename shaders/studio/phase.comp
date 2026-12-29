@@ -1,0 +1,258 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+#include "liquid.glsl"
+#include "atlas.glsl"
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 4) in;
+// Film and liquid mass are in reference particle units. Thermal energy
+// uses the heat capacity of one reference particle as the unit.
+float filmFlux(ivec3 c) {
+    if (!validCell(c) || c.y == 0)
+        return 0.;
+    float m = imageLoad(filmWater, c).x;
+    if (staticDistance(c - Y) < 0.)
+        return 0.;
+    return min(m, max(0., m - .004) * min(1., duration * 11.));
+}
+float conduct(ivec3 c, float mass, float temperature) {
+    float flux = 0.;
+    for (int k = 0; k < 6; k++) {
+        ivec3 d = c;
+        d[k / 2] += k % 2 == 0 ? 1 : -1;
+        if (!validCell(d))
+            continue;
+        vec2 neighbour = imageLoad(fluidData, d).xy;
+        flux += min(mass, neighbour.x) * (neighbour.y - temperature);
+    }
+    return flux * min(.145, duration * 2.45 / (dx * dx));
+}
+void exchangePhase(ivec3 c) {
+    int index = linearCell(c);
+    vec3 p = cellPosition(c);
+    float dt = duration;
+    float volume = dx * dx * dx;
+    float solid = staticDistance(c);
+    vec4 s = hasWater ? imageLoad(fluidData, c) : vec4(0);
+    float mass = s.x, heat = s.y;
+    float wet = sat(s.w);
+    bool link = hasWater && hasGas && enabled(16);
+    vec2 film = imageLoad(filmWater, c).xy;
+    float received = float(depositMass[index]) / 65536.;
+    depositMass[index] = 0;
+    film.x += received + filmFlux(c + Y) - filmFlux(c);
+    float initialFilm = film.x;
+    float filmVapor = 0., filmHeat = 0.;
+    float nearby = wet;
+    if (hasWater && (solid < 1.8 * dx || c.y == 0)) {
+        for (int j = 0; j < 6; j++) {
+            ivec3 d = c;
+            d[j / 2] += j % 2 == 0 ? 1 : -1;
+            if (validCell(d))
+                nearby = max(nearby, sat(imageLoad(fluidData, d).w));
+        }
+    }
+    float contact = solid < 1.6 * dx || c.y == 0 ? nearby : 0.;
+    film.y = max(film.y * exp(-dt * .38), sat(contact * 1.7 + film.x * 6.));
+    if (!link && !woodFire()) {
+        imageStore(phaseMass, c, vec4(0));
+        imageStore(phaseForce, c, vec4(0));
+        imageStore(filmNext, c, vec4(film, 0, 0));
+        imageStore(bedNext, c, vec4(0));
+        if (hasWater && hasGas) {
+            account[index * 3] = vec4(mass, mass, 0, 0);
+            account[index * 3 + 1] = vec4(0);
+            account[index * 3 + 2] = vec4(film.x, 0, 0, 0);
+        }
+        return;
+    }
+    // Place volatilized fuel in air above the evolving oil interface.
+    vec3 interfacePoint = sceneID == OilFire ? p + Y * (1.25 * dx) : p;
+    vec3 uv = atlasUVAt(interfacePoint, false, u.features.y);
+    vec4 gas = uv.x < 0. ? vec4(0) : textureLod(gasTex, uv, 0);
+    vec3 wind = uv.x < 0. ? vec3(0) : textureLod(velTex, uv, 0).xyz;
+    vec4 bed = imageLoad(thermal, c);
+    float cooling = 0.;
+    if (woodFire() && p.y < 16. && length(p.xz - vec2(48, 32)) < 18.5) {
+        if (bed.x == 0. && bed.w == 0.)
+            bed = vec4(1., .11, 0., .0001);
+        float oldWet = bed.z, hot = bed.y;
+        for (int i = 0; i < 6; i++) {
+            ivec3 d = c;
+            d[i / 2] += i % 2 == 0 ? 1 : -1;
+            vec4 nearBed = imageLoad(thermal, clamp(d, ivec3(0), L - 1));
+            oldWet = max(oldWet, nearBed.z * exp(-dx * .33));
+            hot = max(hot, nearBed.y * .91);
+        }
+        // A dark stain can outlive actual water. Only fluid or a mobile
+        // surface film may resaturate the fuel.
+        float spray = link ? max(nearby, sat((film.x - .008) * .36)) : 0.;
+        bed.z = max(oldWet * exp(-dt * (1. + .7 * max(0., hot - .3)) / u.wood.y), sat(spray * 3.6));
+        float dry = 1. - smoothstep(.08, .44, bed.z);
+        float ignition = enabled(64) && fuelOn ? .79 * dry : 0.;
+        bed.y = mix(bed.y, max(max(hot * .77, gas.y * .65), ignition), 1. - exp(-dt * 5.));
+        float consumed = min(bed.x, dt * .052 * dry * smoothstep(.38, .78, bed.y) * u.fire.z);
+        bed.x -= consumed;
+        bed.w = min(1., bed.w + consumed);
+        bed.y = min(1.9, bed.y + consumed * 2.);
+        cooling = min(max(0., bed.y - heat * .38) * volume, dt * spray * mass * 5.);
+        bed.y = max(.06, bed.y - cooling / volume) * exp(-dt * .64 * bed.z);
+        if (link && film.x > 0. && wet < .6) {
+            float energy = max(0., bed.y - .10) * volume;
+            // Direct heating can evaporate the surface film even after the
+            // interior of the fuel has cooled. Charge only the heat used.
+            float local = exp(-sq(length(p.xz - vec2(48, 32)) / 16.));
+            float pilot = enabled(64) && fuelOn ? u.wood.z * local : 0.;
+            float available = dt * pilot * 2.7 * volume;
+            float rate = film.x * (1. - exp(-dt * (1. + pilot + bed.y)));
+            filmVapor = min(rate, (energy + available) / u.climate.w);
+            filmHeat = min(filmVapor * u.climate.w, available);
+            bed.y -= (filmVapor * u.climate.w - filmHeat) / volume;
+            film.x -= filmVapor;
+        }
+        if (bed.z > .18)
+            atomicAdd(state[kWetCells], 1u);
+        atomicAdd(state[kMoisture], uint(4096. * bed.z));
+        atomicAdd(state[kCharring], uint(4096. * bed.w));
+    } else
+        bed = vec4(0);
+    imageStore(bedNext, c, bed);
+    if (!hasWater || !hasGas) {
+        imageStore(filmNext, c, vec4(film, 0, 0));
+        return;
+    }
+    float attached = 0., rejoin = 0., evaporated = 0., oil = 0., gasHeat = 0., heater = 0.;
+    vec3 kick = vec3(0);
+    float thermalChange = 0., sensible = 0.;
+    float updated = mass;
+    if (mass > 1e-5 && link) {
+        float conduction = conduct(c, mass, heat);
+        float capacity = volume * 1.2;
+        float gain = (1. - exp(-dt * u.climate.x * wet)) * capacity * max(0., gas.y - .54 * heat);
+        gasHeat = min(gain, 1.5 * mass);
+        if (sceneID == OilFire)
+            gasHeat = min(gasHeat, max(0., (2. - heat) * mass - conduction));
+        if (sceneID == Boil && enabled(128)) {
+            float range = length(p.xz - vec2(48, 32));
+            heater = dt * u.climate.z * mass * exp(-p.y * .36) * exp(-sq(range / 19.));
+        }
+        // Continuous pilot heat also reaches water clinging to the logs.
+        // A moving jet carries it away; retained droplets heat up over time.
+        if (sceneID == Quench && fuelOn && enabled(64) && p.y < 15.) {
+            float local = exp(-sq(length(p.xz - vec2(48, 32)) / 13.));
+            heater = dt * mass * u.wood.z * local * smoothstep(.75, 5., p.y);
+        }
+        thermalChange = gasHeat + heater + conduction + cooling;
+        float next = heat + thermalChange / mass;
+        if (sceneID == OilFire) {
+            float air = 1. - smoothstep(.05, .63, fillAt(p + Y * (1.4 * dx)));
+            // Vapour originates in locally heated oil. Ignition begins
+            // at the pilot and is subsequently sustained by the hot gas.
+            vec2 offset = (p.xz - vec2(44, 32)) / vec2(22, 15);
+            float pilot = enabled(64) ? 1. - smoothstep(.42, 1., length(offset)) : 0.;
+            float hot = max(pilot, smoothstep(.42, .94, next) * .83);
+            float variation = .42 + 1.15 * noise(vec3(p.xz * .24, elapsed * 1.9));
+            oil = min(mass, dt * air * mass * u.fire.x * hot * variation * float(fuelOn));
+        } else {
+            evaporated = min(mass, max(0., next - 1.) * mass / u.climate.w);
+            next -= evaporated * u.climate.w / mass;
+        }
+        sensible = mass * (next - heat);
+        attached = min(mass - evaporated - oil, contact * dt * .065 * mass);
+        if (film.x > .002 && solid > 1.5 && wet > .5)
+            rejoin = film.x;
+        film.x += attached - rejoin;
+        updated = max(0., mass - evaporated - attached - oil + rejoin);
+        float mixed = (max(.0, updated - rejoin) * next + rejoin * .28) / max(updated, .000001);
+        exchange[4 * index] = floatBitsToInt(updated / mass);
+        exchange[4 * index + 1] = floatBitsToInt(mixed);
+        vec3 v = imageLoad(rawMAC, c).xyz;
+        kick = (v - wind) * (mass / (capacity + mass)) * (1. - exp(-u.wood.x * dt));
+        if (evaporated > .00001)
+            kick.y += min(18., 45. * evaporated / volume);
+        if (sceneID == Boil && evaporated > .0001)
+            atomicAdd(state[kBoiling], 1u);
+    } else {
+        exchange[4 * index] = floatBitsToInt(1.);
+        exchange[4 * index + 1] = floatBitsToInt(heat);
+    }
+    float droplet = 0.;
+    if (link && dt > 0. && film.x > .022 && solid > .2 && p.y > 3. && !continuous() &&
+        staticDistance(c - Y) > .1) {
+        uint freeIndex = atomicAdd(state[kDripCursor], 1u);
+        if (freeIndex < state[kFree]) {
+            uint id = order[state[kLive] + freeIndex];
+            droplet = min(.56, film.x);
+            film.x -= droplet;
+            particles[id] = createParticle(p, vec3(0, -3, 0), droplet, .42);
+            atomicAdd(state[kDripCount], 1u);
+        }
+    }
+    imageStore(filmNext, c, vec4(max(film, vec2(0)), 0, 0));
+    float rate = 1. / max(dt, .00001);
+    evaporated += filmVapor;
+    float released = evaporated;
+    if (sceneID == Boil) {
+        // Conservative first-order rise of vapour bubbles. Film condensed
+        // on overhead solids falls back through the same liquid solver.
+        float rise = min(1., 19. * dt / dx);
+        float before = surfaceBudget[index * 2];
+        float fromBelow = c.y > 0 ? surfaceBudget[2 * linearCell(c - Y)] * rise : 0.;
+        float held = before * (1. - rise) + fromBelow + evaporated;
+        released = wet < .07 || c.y == L.y - 1 ? held : 0.;
+        surfaceBudget[index * 2 + 1] = held - released;
+        if (released > 0.)
+            kick.y += min(1.9, 35. * released / volume);
+    }
+    if (max(max(released, oil), abs(gasHeat)) > 1.e-6) {
+        ivec3 page = ivec3((interfacePoint - gasOrigin) / (8. * gasH));
+        if (validPage(page))
+            atomicOr(phasePages[flatten(page, brickN)], 1u);
+    }
+    imageStore(phaseMass, c,
+               vec4(released / volume, gasHeat / (1.2 * volume), oil / volume, 0.) * rate +
+                   vec4(0, 0, 0, link && sceneID != OilFire ? wet : 0.));
+    imageStore(phaseForce, c, vec4(kick * rate, 0));
+    account[index * 3] = vec4(mass + initialFilm, updated + film.x, evaporated, oil + droplet);
+    account[index * 3 + 1] =
+        vec4(thermalChange + filmVapor * u.climate.w, sensible, evaporated * u.climate.w, received);
+    float heldGas = sceneID == Boil ? surfaceBudget[index * 2 + 1] : 0.;
+    heater += filmHeat;
+    account[index * 3 + 2] =
+        vec4(film.x, heldGas, heater, gasHeat + cooling + filmVapor * u.climate.w - filmHeat);
+    if (heater > 0.)
+        atomicAdd(state[kHeater], uint(round(heater * 4096.)));
+    if (evaporated > 0.)
+        atomicAdd(state[kEvaporation], uint(round(evaporated * 4096.)));
+    if (oil > 0.)
+        atomicAdd(state[kOilReleased], uint(round(oil * 4096.)));
+    if (droplet > 0.)
+        atomicAdd(state[kDrips], uint(round(droplet * 4096.)));
+}
+void main() {
+    ivec3 c = ivec3(gl_GlobalInvocationID);
+    if (!validCell(c))
+        return;
+#ifdef PASS_wetWall
+    // With no gas or phase change, only the surface stain has a history.
+    if (c.y > 0 && staticDistance(c) >= 1.6 * dx)
+        return;
+    float contact = imageLoad(fluidData, c).w;
+    for (int j = 0; j < 6; j++) {
+        ivec3 q = c;
+        q[j / 2] += (j & 1) == 0 ? 1 : -1;
+        if (validCell(q))
+            contact = max(contact, imageLoad(fluidData, q).w);
+    }
+    float prior = imageLoad(filmWater, c).y;
+    imageStore(filmWater, c, vec4(0, max(prior * exp(-duration * .38), sat(contact * 1.7)), 0, 0));
+#elif defined(PASS_matchPhase)
+    exchangePhase(c);
+#else
+    if (sceneID == Boil && enabled(16)) {
+        int index = 2 * linearCell(c);
+        surfaceBudget[index] = surfaceBudget[index + 1];
+    }
+    imageStore(thermal, c, imageLoad(bedNext, c));
+    imageStore(filmWater, c, imageLoad(filmNext, c));
+#endif
+}

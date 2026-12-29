@@ -1,0 +1,338 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+#include "liquid.glsl"
+#include "implicit.glsl"
+#if defined(PASS_sampleMass) || defined(PASS_ellipsoids) || defined(PASS_screenSplat)
+layout(local_size_x = 256) in;
+#elif defined(PASS_screenX) || defined(PASS_screenY) || defined(PASS_screenNormal) || defined(PASS_sdfView)
+layout(local_size_x = 8, local_size_y = 8) in;
+#else
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 4) in;
+#endif
+int index3(ivec3 p) {
+    ivec3 dim = imageSize(iso);
+    return p.x + dim.x * (p.y + dim.y * p.z);
+}
+void sampleMass(int id) {
+    Particle s = particles[id];
+    if (s.pos.w > 0.)
+        atomicAdd(acc[linearCell(ivec3(s.pos.xyz / dx))], int(round(s.pos.w * 4096.)));
+}
+float coverage(ivec3 c) { return validCell(c) ? float(acc[linearCell(c)]) / (4096. * restMass()) : 0.; }
+// Confidently interior cells give eight negative samples without
+// evaluating overlapping anisotropic kernels deep beneath the surface.
+bool bulkCell(ivec3 c) {
+    float mass = coverage(c);
+    if (mass < .5)
+        return false;
+    float nearby = min(min(coverage(c - X), coverage(c + X)), min(coverage(c - Y), coverage(c + Y)));
+    nearby = min(nearby, min(coverage(c - Z), coverage(c + Z)));
+    if (nearby < .26)
+        return false;
+    for (int j = 0; j < 8; j++) {
+        ivec3 d = 2 * c + (ivec3(j, j >> 1, j >> 2) & 1);
+        fieldSum[index3(d)] = 262144u;
+    }
+    if (mass < .67)
+        return false;
+    float average = 0.;
+    for (int i = 0; i < 27; i++) {
+        ivec3 d = ivec3(i % 3, i / 3 % 3, i / 9) - 1;
+        float value = coverage(c + d);
+        if (value < .24)
+            return false;
+        average += value;
+    }
+    return average > 24.;
+}
+void orient(ivec3 c) {
+    if (u.grid.w >= 4194304 && bulkCell(c)) {
+        imageStore(anisotropy, c, vec4(0));
+        return;
+    }
+    // Local covariance of the mass-weighted spatial bins. The smallest
+    // eigenvector (inverse iteration) is the short axis of the kernel.
+    float rho = density(c);
+    vec3 axis = waterNormal(c);
+    float aspect = 1.;
+    if (rho > .001 && rho < 1.25 && dot(axis, axis) > .1) {
+        mat3 cov = mat3(0);
+        vec3 mean = vec3(0);
+        float total = 0.;
+        for (int k = 0; k < 27; k++) {
+            ivec3 r = ivec3(k % 3, k / 3 % 3, k / 9) - 1;
+            vec3 q = vec3(r);
+            float w = density(c + r);
+            mean += w * q;
+            cov += w * outerProduct(q, q);
+            total += w;
+        }
+        mean /= max(.001, total);
+        cov = cov / max(.001, total) - outerProduct(mean, mean) + mat3(.06);
+        mat3 solve = inverse(cov);
+        axis = norm(solve * (solve * axis));
+        float minor = max(.04, dot(axis, cov * axis));
+        float major = .5 * (cov[0].x + cov[1].y + cov[2].z - minor);
+        aspect = clamp(sqrt(major / minor), 1., 1.85);
+    }
+    imageStore(anisotropy, c, vec4(axis, aspect));
+}
+void splatKernel(Particle s) {
+    float h = spacing();
+    vec3 q = s.pos.xyz / h - .5;
+    ivec3 c = clamp(ivec3(s.pos.xyz / dx), ivec3(0), L - 1);
+    vec4 axis = imageLoad(anisotropy, c);
+    if (axis.w == 0.)
+        return;
+    float stretch = pow(axis.w, 1. / 3.);
+    float r = 2.12 * stretch;
+    float a = axis.w * axis.w - 1.;
+    // Tight projected bounds of the ellipsoid with inverse shape
+    // I + a*n*n^T. Account for the half-precision normal length.
+    vec3 extent = r * sqrt(max(vec3(0), 1. - (a / (1. + a * dot(axis.xyz, axis.xyz))) * axis.xyz * axis.xyz));
+    ivec3 lo = max(ivec3(ceil(q - extent)), ivec3(0)), hi = min(ivec3(floor(q + extent)), imageSize(iso) - 1);
+    float weight = 32768. * s.pos.w * 1.5666815 / pow(2.12 * h, 3.);
+    for (int z = lo.z; z <= hi.z; z++)
+        for (int y = lo.y; y <= hi.y; y++)
+            for (int x = lo.x; x <= hi.x; x++) {
+                ivec3 p = ivec3(x, y, z);
+                vec3 d = vec3(p) - q;
+                float v = 1. - (dot(d, d) + a * sq(dot(d, axis.xyz))) / (r * r);
+                if (v > 0.)
+                    atomicAdd(fieldSum[index3(p)], uint(round(weight * v * v * v)));
+            }
+}
+uint initialDistance(ivec3 c) {
+    float rho = fieldSum[index3(c)] / (32768. * 8.);
+    bool edge = any(equal(c, ivec3(0))) || any(equal(c, imageSize(iso) - 1));
+    float d = clamp((.47 - rho) * 1.7, -1., 1.);
+    if (edge)
+        d = max(d, .27);
+    imageStore(iso, c, vec4(d * spacing()));
+    imageStore(isoTemp, c, vec4(d * spacing()));
+    return d < 0. ? 1u : 2u;
+}
+#ifdef PASS_initialDistance
+shared uint signs;
+void classifyBlock() {
+    ivec3 tile = ivec3(gl_WorkGroupID);
+    ivec3 p = tile * 8 + ivec3(gl_LocalInvocationID);
+    if (gl_LocalInvocationIndex == 0)
+        signs = 0;
+    barrier();
+    uint bits = initialDistance(p) | initialDistance(p + 4 * Z);
+    atomicOr(signs, bits);
+    barrier();
+    if (gl_LocalInvocationIndex == 0)
+        surfaceBlocks[tileID(tile)] = signs;
+}
+#endif
+void markSurface(ivec3 tile) {
+    ivec3 count = L / 4;
+    if (any(greaterThanEqual(tile, count)))
+        return;
+    uint mask = surfaceBlocks[tileID(tile)];
+    // Include a halo for the Eikonal iterations and cubes straddling
+    // block boundaries. Even at the highest preset this is <= 61440 jobs.
+    for (int i = 0; i < 27 && mask != 3u; i++) {
+        ivec3 q = clamp(tile + ivec3(i % 3, i / 3 % 3, i / 9) - 1, ivec3(0), count - 1);
+        mask |= surfaceBlocks[tileID(q)];
+    }
+    surfaceBlocks[tileID(tile) + cellCount() / 64] = mask;
+    if (mask == 3u)
+        surfaceList[atomicAdd(state[kSurfaceX], 1u)] = uvec4(tile * 8, 0);
+}
+float at(ivec3 c, bool alt) {
+    c = clamp(c, ivec3(0), imageSize(iso) - 1);
+    return alt ? imageLoad(isoTemp, c).x : imageLoad(iso, c).x;
+}
+void smoothDistance(ivec3 p) {
+    if (pc.work.x == 0) {
+        // Eight filtered fetches implement a separable 3x3x3 convolution
+        // with the same variance as four 6-neighbour diffusion passes.
+        vec3 inverseExtent = 1. / vec3(imageSize(iso));
+        float smoothField = 0.;
+        for (int i = 0; i < 8; i++) {
+            vec3 cornerSign = vec3(ivec3(i, i >> 1, i >> 2) & 1) * 2. - 1.;
+            vec3 samplePoint = (vec3(p) + .5 + cornerSign * (4. * .47 / 3.)) * inverseExtent;
+            smoothField += textureLod(sdfTex, samplePoint, 0).x * .125;
+        }
+        if (any(equal(p, ivec3(0))) || any(equal(p, imageSize(iso) - 1)))
+            smoothField = max(smoothField, .25 * spacing());
+        imageStore(isoTemp, p, vec4(smoothField));
+        return;
+    }
+    bool alt = (pc.work.x & 1) != 0;
+    float center = at(p, alt);
+    vec3 a = vec3(at(p - X, alt), at(p - Y, alt), at(p - Z, alt));
+    vec3 b = vec3(at(p + X, alt), at(p + Y, alt), at(p + Z, alt));
+    float signD = sign(center);
+
+    float value = center;
+    vec3 sides = min(signD * a, signD * b);
+    float nearest = min(min(sides.x, sides.y), sides.z);
+    if (nearest > 0.) {
+        // Closed-form upwind Eikonal solve with one, two or three neighbours.
+        float furthest = max(max(sides.x, sides.y), sides.z);
+        float middle = sides.x + sides.y + sides.z - nearest - furthest;
+        float h2 = sq(spacing());
+        float candidate = nearest + spacing();
+        if (candidate > middle)
+            candidate = .5 * (nearest + middle + sqrt(max(0., 2. * h2 - sq(middle - nearest))));
+        if (candidate > furthest) {
+            vec3 variation = sides - sides.yzx;
+            candidate = (sides.x + sides.y + sides.z + sqrt(max(0., 3. * h2 - dot(variation, variation)))) / 3.;
+        }
+        value = signD * candidate;
+    }
+    if (alt)
+        imageStore(iso, p, vec4(value));
+    else
+        imageStore(isoTemp, p, vec4(value));
+}
+const ivec2 edges[12] = ivec2[](ivec2(0, 1), ivec2(2, 3), ivec2(4, 5), ivec2(6, 7), ivec2(0, 2), ivec2(1, 3),
+                                ivec2(4, 6), ivec2(5, 7), ivec2(0, 4), ivec2(1, 5), ivec2(2, 6), ivec2(3, 7));
+ivec3 corner(int i) { return ivec3(i, i >> 1, i >> 2) & 1; }
+uint octNormal(vec3 n) {
+    n /= max(1e-8, dot(abs(n), vec3(1)));
+    if (n.z < 0.)
+        n.xy = (1. - abs(n.yx)) * mix(vec2(-1), vec2(1), greaterThanEqual(n.xy, vec2(0)));
+    return packSnorm2x16(n.xy);
+}
+void march(ivec3 c) {
+    if (any(greaterThanEqual(c, imageSize(iso) - 1)))
+        return;
+    int mask = 0;
+    float values[8];
+    for (int i = 0; i < 8; i++) {
+        values[i] = imageLoad(iso, c + corner(i)).x;
+        if (values[i] < 0.)
+            mask |= 1 << i;
+    }
+    if (mask == 0 || mask == 255)
+        return;
+    uint count = mcTable[mask * 12];
+    uint base = atomicAdd(state[kVertexCursor], 3u * count);
+    if (base + 3u * count > uint(meshVerts.length())) {
+        atomicAdd(state[kMeshOverflow], count);
+        return;
+    }
+    atomicMax(state[kVertexCount], base + 3u * count);
+    for (int t = 0; t < int(count); t++) {
+        uint code = mcTable[mask * 12 + 1 + t];
+        for (int j = 0; j < 3; j++) {
+            ivec2 e = edges[(code >> (4 * j)) & 15u];
+            float weight = values[e.x] / (values[e.x] - values[e.y]);
+            vec3 p = (vec3(c) + .5 + mix(vec3(corner(e.x)), vec3(corner(e.y)), weight)) * spacing();
+            meshVerts[base + 3 * t + j] = vec4(p, uintBitsToFloat(octNormal(surfaceNormal(p))));
+        }
+    }
+}
+void splatScreen(Particle s) {
+    vec3 delta = s.pos.xyz - u.eye.xyz;
+    float z = dot(delta, u.forward.xyz);
+    if (z < .15)
+        return;
+    float scale = .5 * viewport.y / (length(u.up.xyz) * z);
+    vec2 center = projectPoint(delta, u.forward.xyz, u.right.xyz, u.up.xyz) * viewport - .5 - u.film.xy;
+    float radius = clamp(.53 * pow(s.pos.w, 1. / 3.) * scale, .4, 60.);
+    ivec2 lo = max(ivec2(ceil(center - radius)), ivec2(0)),
+          hi = min(ivec2(floor(center + radius)), viewport - 1);
+    for (int y = lo.y; y <= hi.y; y++)
+        for (int x = lo.x; x <= hi.x; x++) {
+            vec2 d = vec2(x, y) - center;
+            float t = radius * radius - dot(d, d);
+            if (t < 0.)
+                continue;
+            float dz = sqrt(t) / scale;
+            int k = pixel(ivec2(x, y));
+            atomicMax(screenBits[k].x, floatBitsToUint(1000. - z + dz));
+            atomicAdd(screenBits[k].y, uint(round(dz * 408.)));
+        }
+}
+float readEye(ivec2 p, bool alt) {
+    p = clamp(p, ivec2(0), viewport - 1);
+    if (alt)
+        return imageLoad(smoothX, p).x;
+    uint bits = screenBits[pixel(p)].x;
+    return bits == 0u ? 0. : 1000. - uintBitsToFloat(bits);
+}
+float filterEye(ivec2 q, bool alt) {
+    float z = readEye(q, alt);
+    if (z == 0.)
+        return 0.;
+    float sum = z, w = 1.;
+    ivec2 off = alt ? Y.xy : X.xy;
+    for (int i = -9; i <= 9; i++) {
+        if (i == 0)
+            continue;
+        float x = readEye(q + i * off, alt);
+        float weight = exp(-.03 * i * i - .053 * sq(x - z));
+        sum += x * weight;
+        w += weight;
+    }
+    return sum / w;
+}
+vec3 screenPoint(ivec2 q) {
+    float z = imageLoad(smoothY, clamp(q, ivec2(0), viewport - 1)).x;
+    vec3 d = primary(q);
+    return d * z / dot(u.forward.xyz, d);
+}
+vec3 tangent(vec3 p, ivec2 q, ivec2 axis) {
+    vec3 a = p - screenPoint(q - axis), b = screenPoint(q + axis) - p;
+    return dot(a, a) < dot(b, b) ? a : b;
+}
+void main() {
+    ivec3 c = ivec3(gl_GlobalInvocationID);
+    ivec2 q = c.xy;
+#ifdef PASS_sampleMass
+    if (c.x < u.grid.w)
+        sampleMass(c.x);
+#elif defined(PASS_ellipsoids)
+    if (c.x < u.grid.w) {
+        Particle s = particles[c.x];
+        if (s.pos.w > 0.)
+            splatKernel(s);
+    }
+#elif defined(PASS_screenSplat)
+    if (c.x < u.grid.w) {
+        Particle s = particles[c.x];
+        if (s.pos.w > 0.)
+            splatScreen(s);
+    }
+#elif defined(PASS_orient)
+    if (validCell(c))
+        orient(c);
+#elif defined(PASS_initialDistance)
+    classifyBlock();
+#elif defined(PASS_surfaceList)
+    markSurface(c);
+#elif defined(PASS_smoothDistance) || defined(PASS_march)
+    c = ivec3(surfaceList[gl_WorkGroupID.x].xyz) + ivec3(gl_LocalInvocationID);
+#ifdef PASS_smoothDistance
+    smoothDistance(c);
+    smoothDistance(c + 4 * Z);
+#else
+    march(c);
+    march(c + 4 * Z);
+#endif
+#else
+    if (any(greaterThanEqual(q, viewport)))
+        return;
+#ifdef PASS_screenX
+    imageStore(smoothX, q, vec4(filterEye(q, false)));
+#elif defined(PASS_screenY)
+    imageStore(smoothY, q, vec4(filterEye(q, true)));
+#elif defined(PASS_screenNormal)
+    vec3 p = screenPoint(q);
+    vec3 n = norm(cross(tangent(p, q, Y.xy), tangent(p, q, X.xy)));
+    imageStore(waterHit, q, vec4(n, length(p)));
+#elif defined(PASS_sdfView)
+    vec3 dir = primary(q), eye = u.eye.xyz;
+    vec2 range = boxHit(eye, dir, vec3(0), TANK);
+    float t = crossing(eye, dir, max(0., range.x), range.y, phi(eye) < 0. ? -1. : 1., 224);
+    imageStore(waterHit, q, t < 0. ? vec4(0) : vec4(surfaceNormal(eye + t * dir), t));
+#endif
+#endif
+}

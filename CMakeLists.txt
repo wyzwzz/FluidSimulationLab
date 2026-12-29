@@ -22,6 +22,14 @@ lab_dependency(glfw https://codeload.github.com/glfw/glfw/zip/refs/tags/3.4
     a133ddc3d3c66143eba9035621db8e0bcf34dba1ee9514a9e23e96afd39fd57a)
 lab_dependency(imgui https://codeload.github.com/ocornut/imgui/zip/refs/tags/v1.91.9b
     fd37507c8476a6d14cc7c4b352401f31bcbd0f0d995d35390811e968c466f46e)
+lab_dependency(cgltf https://codeload.github.com/jkuhlmann/cgltf/zip/refs/tags/v1.15
+    a2f5f6db978fd269a107e9284f4a7bac5d1132cd7cc5e6464e60c8aff81001d1)
+lab_dependency(stb https://codeload.github.com/nothings/stb/zip/f58f558c120e9b32c217290b80bad1a0729fbb2c
+    119b9f3cca3e50225dc946ed1acd1b7a160943bc8bf549760109cea4e4e7c836)
+set(GLM_BUILD_LIBRARY OFF CACHE BOOL "")
+set(GLM_BUILD_TESTS OFF CACHE BOOL "")
+lab_dependency(glm https://codeload.github.com/g-truc/glm/zip/refs/tags/1.0.1
+    09c5716296787e1f7fcb87b1cbdbf26814ec1288ed6259ccd30d5d9795809fa5)
 add_library(ui STATIC
     ${imgui_SOURCE_DIR}/imgui.cpp ${imgui_SOURCE_DIR}/imgui_widgets.cpp
     ${imgui_SOURCE_DIR}/imgui_draw.cpp ${imgui_SOURCE_DIR}/imgui_tables.cpp
@@ -88,8 +96,12 @@ foreach(kind IN ITEMS FIRE SMOKE PHASES)
         DEPENDS shaders/occupancy.comp VERBATIM)
     list(APPEND outputs "${out}")
 endforeach()
+include(Studio.cmake)
 add_custom_target(shaders DEPENDS ${outputs})
 add_executable(FluidLab src/main.cpp src/gpu.cpp src/fluid.cpp src/ui.cpp src/acceptance.cpp src/volume_acceptance.cpp src/fire_acceptance.cpp src/water_acceptance.cpp src/phase_acceptance.cpp)
+target_sources(FluidLab PRIVATE ${studio_sources})
+target_include_directories(FluidLab PRIVATE src shaders/studio ${glm_SOURCE_DIR} ${cgltf_SOURCE_DIR} ${stb_SOURCE_DIR})
+target_compile_definitions(FluidLab PRIVATE GLM_FORCE_DEPTH_ZERO_TO_ONE GLM_FORCE_RADIANS)
 add_dependencies(FluidLab shaders)
 target_compile_features(FluidLab PRIVATE cxx_std_20)
 target_link_libraries(FluidLab PRIVATE ui)

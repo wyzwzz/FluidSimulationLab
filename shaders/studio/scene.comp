@@ -1,0 +1,73 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+#include "trace.glsl"
+#ifdef PASS_shadow
+#include "atlas.glsl"
+#endif
+layout(local_size_x = 8, local_size_y = 8) in;
+void main() {
+    ivec2 q = ivec2(gl_GlobalInvocationID.xy);
+#ifdef PASS_prefilter
+    int layer = int(gl_GlobalInvocationID.z);
+    float rough = (float(layer) + .5) / 8.;
+    vec2 st = (vec2(q) + .5) / vec2(256, 128);
+    vec2 angle = vec2(2. * PI * (st.x - .5), PI * st.y);
+    vec3 n = vec3(cos(angle.x) * sin(angle.y), cos(angle.y), sin(angle.x) * sin(angle.y));
+    vec3 x = norm(cross(n, vec3(0, 1, 0))), y = cross(n, x);
+    vec3 c = vec3(0);
+    float total = 0.;
+    for (int j = 0; j < 128; j++) {
+        float xi = (float(j) + .5) / 128.;
+        float phi = j * 2.399963;
+        float cost = sqrt((1. - xi) / (1. + (pow(rough, 4.) - 1.) * xi));
+        vec3 h = n * cost + sqrt(max(0., 1. - cost * cost)) * (x * cos(phi) + y * sin(phi));
+        vec3 d = reflect(-n, h);
+        float weight = sat(dot(n, d));
+        c += weight * sky(d);
+        total += weight;
+    }
+    imageStore(filteredEnv, ivec3(q, layer), vec4(c / max(total, .01), 1));
+#elif defined(PASS_shadow)
+    vec2 uv = ((vec2(q) + .5) / 1024. - .5) * shadowWidth;
+    vec3 origin = shadowCenter + shadowRight() * uv.x + shadowUp() * uv.y + u.sun.xyz * 225.;
+    Hit h = traceWorld(origin, -u.sun.xyz, 500., false);
+    float visibility = 1.;
+    // Store the transmittance to the actual receiving surface separately
+    // from the solid depth used by the volumetric lighting cache.
+    if (hasGas && h.index != -1 && envID != 2) {
+        vec3 p = origin - h.t * u.sun.xyz;
+        vec2 entry = boxHit(p, u.sun.xyz, gasOrigin, gasOrigin + 96.);
+        float begin = max(0., entry.x);
+        float stepSize = (entry.y - begin) / 24.;
+        float optical = 0.;
+        if (stepSize > 0.)
+            for (int i = 0; i < 24 && optical < 6.; i++) {
+                vec4 s = sampleAtlas(gasTex, p + u.sun.xyz * (begin + (float(i) + .5) * stepSize), false);
+                optical += stepSize * (.64 * s.x + .175 * s.w) * u.volume.x;
+            }
+        visibility = exp(-optical);
+    }
+    imageStore(shadowMap, q, vec4(h.t, visibility, 0, 0));
+#else
+    if (any(greaterThanEqual(q, viewport)))
+        return;
+    vec3 rd = primary(q), ro = u.eye.xyz, n;
+    Hit hit = traceWorld(ro, rd, 800., false);
+    vec3 color = sceneColor(hit, ro, rd, n);
+    if (enabled(8) && hit.index != -1) {
+        vec2 xi = blue(q).xy;
+        float phi = 2. * PI * xi.x;
+        vec3 offset = vec3(cos(phi) * sqrt(xi.y), sin(phi) * sqrt(xi.y), sqrt(1. - xi.y));
+        vec3 tangent = norm(cross(n, abs(n.z) < .95 ? Z : X)), bitangent = cross(n, tangent);
+        vec3 test = tangent * offset.x + bitangent * offset.y + n * offset.z;
+        vec3 point = ro + rd * hit.t;
+        float ao = traceWorld(point + n * .04, test, 12., true).t;
+        color *= mix(.57, 1., smoothstep(0., 12., ao));
+    }
+    imageStore(geometry, q, vec4(n, hit.t));
+    imageStore(baseColor, q, vec4(color, 1));
+    imageStore(litSurface, q, vec4(color, hit.t));
+    imageStore(radiance, q, vec4(color, hit.t));
+#endif
+}

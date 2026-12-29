@@ -1,0 +1,150 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+#include "liquid.glsl"
+#include "implicit.glsl"
+layout(local_size_x = 256) in;
+// 0: ballistic spray, 1: foam, 2: subsurface bubble, 3: suspended mist.
+void emitWhite(uint id) {
+    if (id >= uint(u.grid.w) || u.options.w == 3 || u.options.w == 4)
+        return;
+    Particle a = particles[id];
+    if (a.pos.w <= 0.)
+        return;
+    vec3 p = a.pos.xyz, v = a.vel.xyz;
+    float speed = length(v);
+    bool boiling = sceneID == Boil && enabled(16) && a.vel.w > .98;
+    if (!boiling && speed < 11. && a.cx.w < .1)
+        return;
+    float wet = fillAt(p);
+    if (!boiling && (wet > 1.03 || wet < .005))
+        return;
+    uint seed = id + uint(frameIndex) * 1034567u;
+    float test = particleSeed(seed);
+    float spray = smoothstep(17., 75., speed);
+    float surface = 1. - smoothstep(.62, .95, wet);
+    float potential = boiling ? .024 : surface * spray + 1.8 * a.cx.w;
+    if (test >= potential * u.white.x * u.white.w * 4. * particleMass())
+        return;
+    ivec3 c = clamp(ivec3(p / dx), ivec3(0), L - 1);
+    float curve = abs(waterNormal(c + X).x - waterNormal(c - X).x + waterNormal(c + Y).y -
+                      waterNormal(c - Y).y + waterNormal(c + Z).z - waterNormal(c - Z).z);
+    vec3 ax = linearForce(c + X) - linearForce(c - X);
+    vec3 ay = linearForce(c + Y) - linearForce(c - Y);
+    vec3 az = linearForce(c + Z) - linearForce(c - Z);
+    float spin = length(vec3(ay.z - az.y, az.x - ax.z, ax.y - ay.x));
+    float breaking = sat(.085 + .21 * curve + .022 * spin + a.cx.w);
+    if (!boiling && particleSeed(seed + 571u) > breaking)
+        return;
+    vec3 rnd = randomVector(seed + 910719u);
+    int kind = wet > .72 ? 2 : wet < .32 ? 0 : 1;
+    if (rnd.x < .13 * spray)
+        kind = 3;
+    if (rnd.x > .68 && a.cx.w > .25)
+        kind = 2;
+    if (boiling)
+        kind = 2;
+    uint capacity = uint(u.white.z);
+    if (atomicAdd(state[kEmitted], 1u) >= capacity)
+        return;
+    uint j = atomicAdd(state[kWhiteCursor], 1u) % capacity;
+    vec3 offset = (randomVector(seed + 81326u) - .5) * dx;
+    vec3 n = waterNormal(c);
+    p += offset + (kind == 2 ? -.34 : .26) * n;
+    v += offset * 13. + (kind == 0 ? vec3(0, 11. * rnd.y, 0) : vec3(0));
+    float life = (.6 + 1.6 * rnd.z) * (kind == 1 ? 1.55 : kind == 3 ? .66 : 1.);
+    diffuse[j] = Diffuse(vec4(clamp(p, vec3(.02), TANK - .02), life), vec4(v, life),
+                         vec4(kind, .055 + .14 * rnd.y, 0, 0));
+}
+void simulate(uint i) {
+    Diffuse b = diffuse[i];
+    if (b.pos.w <= 0.)
+        return;
+    vec3 p = b.pos.xyz, v = b.vel.xyz;
+    float dt = u.white.w;
+    float wet = fillAt(p);
+    float above = fillAt(p + Y * .7);
+    vec3 water = staggered(macTex, p);
+    int kind = int(b.attr.x);
+    int old = kind;
+    if (kind == 0 && wet > .48 && b.attr.z > .08)
+        kind = wet > .76 ? 2 : 1;
+    if (kind == 1 && wet > .8 && above > .65)
+        kind = 2;
+    if (kind == 2 && above < .28) {
+        kind = 1;
+        if (sceneID == Boil)
+            b.pos.w = min(.15, b.pos.w);
+    }
+    if (kind == 1 && wet < .04)
+        kind = b.attr.y < .10 ? 3 : 0;
+    if (kind == 3 && wet > .3)
+        kind = 1;
+    if (old != kind)
+        atomicAdd(state[kConverted], 1u);
+    if (kind == 0) {
+        v.y -= 156.96 * dt;
+        v *= exp(-1.65 * dt);
+    } else if (kind == 1) {
+        v = mix(v, water, 1. - exp(-dt * 22.));
+        v.y += clamp((wet - .39) * 24., -5., 6.);
+        v.y = mix(v.y, water.y, .32);
+    } else if (kind == 2) {
+        v = mix(v, water + vec3(0, 5. + b.attr.y * 35., 0), 1. - exp(-dt * 14.));
+    } else {
+        vec3 wind = vec3(4. * sin(p.z * .12 + elapsed), 4.5, 3. * cos(p.x * .08 + elapsed));
+        v = mix(v, wind + u.wind.xyz, 1. - exp(-dt * 5.));
+    }
+    p += dt * v;
+    bool lost = any(lessThan(p, vec3(.0))) || any(greaterThan(p, TANK)) || sceneSDF(p) < -.1;
+    b.pos = vec4(p, lost ? 0. : max(0., b.pos.w - dt));
+    b.vel.xyz = v;
+    b.attr.x = float(kind);
+    b.attr.z += dt;
+    diffuse[i] = b;
+    if (b.pos.w > 0.)
+        atomicAdd(state[kSpray + kind], 1u);
+}
+void drawParticle(uint i) {
+    Diffuse s = diffuse[i];
+    if (s.pos.w <= 0.)
+        return;
+    vec3 p = s.pos.xyz - u.eye.xyz;
+    float z = dot(p, u.forward.xyz);
+    if (z < .15)
+        return;
+    int kind = int(s.attr.x);
+    vec2 center = screenUV(s.pos.xyz) * viewport - .5 - u.film.xy;
+    float visible = sat(s.pos.w * 2.) * sat(s.attr.z * 23.);
+    float size = s.attr.y * (kind == 3 ? 4. + 7. * s.attr.z : kind == 1 ? 1.65 : 1.);
+    float r = clamp(size * .5 * viewport.y / (length(u.up.xyz) * z), .62, kind == 3 ? 11. : 5.);
+    ivec2 lo = max(ivec2(0), ivec2(ceil(center - r))), hi = min(viewport - 1, ivec2(floor(center + r)));
+    float eyeDepth = length(p);
+    for (int y = lo.y; y <= hi.y; y++)
+        for (int x = lo.x; x <= hi.x; x++) {
+            vec2 d = (vec2(x, y) - center) / r;
+            float weight = 1. - dot(d, d);
+            if (weight <= 0.)
+                continue;
+            ivec2 q = ivec2(x, y);
+            float hit = imageLoad(waterHit, q).w;
+            float cover = hit > .01 ? max(eyeDepth - hit, 0.) : 0.;
+            if (eyeDepth > imageLoad(geometry, q).w + .2 || cover > 5.)
+                continue;
+            float alpha = visible * weight * exp(-cover * .73) * (kind == 3 ? .04 : kind == 2 ? .35 : .81);
+            atomicAdd(whiteScreen[pixel(q)].x, uint(round(alpha * 1024.)));
+            atomicMax(whiteScreen[pixel(q)].y, (uint((1000. - eyeDepth) * 32768.) << 3) | uint(kind + 1));
+        }
+}
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+#ifdef PASS_spawnWhite
+    emitWhite(i);
+#elif defined(PASS_simulateWhite)
+    if (i < uint(u.white.z))
+        simulate(i);
+#elif defined(PASS_whiteSplat)
+    if (i < uint(u.white.z))
+        drawParticle(i);
+#endif
+}

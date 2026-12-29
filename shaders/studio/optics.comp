@@ -1,0 +1,246 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+#include "trace.glsl"
+#include "implicit.glsl"
+#ifdef FLAME_REFLECTION
+#include "atlas.glsl"
+#endif
+layout(local_size_x = 8, local_size_y = 8) in;
+
+vec3 absorb(vec3 incident, float path) {
+    vec3 tint = u.color.rgb;
+    vec3 transmission = exp(path * (log(max(tint, vec3(.01))) / 12. - u.optics.y));
+    vec3 scatter = mix(vec3(.009, .12, .165), tint * vec3(.88, .77, .62), sat(u.optics.y * 3.1));
+    scatter *= min(vec3(1.8), .38 * u.sunColor.rgb + .38);
+    if (u.options.w == 3) {
+        transmission = exp(-path * vec3(.066, .52, 1.12));
+        scatter = vec3(.48, .12, .006);
+    }
+    return incident * transmission + scatter * (1. - transmission);
+}
+float fresnel(float cosine, float ior) {
+    float f = sq((ior - 1.) / (ior + 1.));
+    return f + (1. - f) * pow(1. - sat(cosine), 5.);
+}
+void focusSun(ivec2 q) {
+    vec2 origin = (q + vec2(.5)) / 512. * TANK.xz;
+    vec3 p = vec3(origin.x, 79.98, origin.y);
+    float t = crossing(p, vec3(0, -1, 0), 0., 80., 1., 155);
+    if (t < 0.)
+        return;
+    p.y -= t;
+    vec3 n = surfaceNormal(p);
+    float flux = max(0., dot(n, u.sun.xyz)) * sunVisibility(p, n);
+    vec3 d = refract(-u.sun.xyz, n, 1. / u.optics.x);
+    if (d.y > -.03)
+        return;
+    vec2 hit = p.xz - p.y * d.xz / d.y;
+    ivec2 uv = ivec2(512. * hit / TANK.xz);
+    if (all(greaterThanEqual(uv, ivec2(0))) && all(lessThan(uv, ivec2(512))))
+        atomicAdd(photons[uv.x + uv.y * 512], uint(1024. * flux * exp(-.008 * t)));
+    if (flux > .01)
+        atomicAdd(state[kLitPhotons], 1u);
+    atomicMax(photons[512 * 512 + q.x + q.y * 512], uint(1024. * p.y));
+}
+vec2 poolLighting(ivec2 q) {
+    vec2 sum = vec2(0);
+    for (int i = 0; i < 25; i++) {
+        ivec2 offset = ivec2(i % 5, i / 5) - 2;
+        ivec2 c = clamp(q + offset, ivec2(0), ivec2(511));
+        float weight = float((3 - abs(offset.x)) * (3 - abs(offset.y))) / 81.;
+        sum += vec2(photons[c.x + c.y * 512], photons[512 * 512 + c.x + c.y * 512]) * weight / 1024.;
+    }
+    return sum;
+}
+vec3 caustic(vec3 p, vec3 light) {
+    if (p.y > 29. || any(lessThan(p.xz, vec2(0))) || any(greaterThan(p.xz, TANK.xz)))
+        return light;
+    vec2 info = textureLod(causticTex, p.xz / TANK.xz, 0).xy;
+    float wet = smoothstep(p.y, p.y + 3., info.y);
+    vec3 focus = vec3(.43, .77, .85) * min(info.x, 5.) * u.sunColor.rgb * .43;
+    return light * mix(vec3(1), vec3(.52) + focus, wet);
+}
+vec3 behind(vec3 origin, vec3 dir) {
+    Hit h = traceWorld(origin, dir, 640., false);
+    vec3 normal;
+    vec3 color = sceneColor(h, origin, dir, normal);
+    return h.index == -1 ? color : caustic(origin + dir * h.t, color);
+}
+vec3 waterPath(vec3 p, vec3 d, vec3 n, bool inside, out float path) {
+    float ior = u.optics.x;
+    vec3 rd = refract(d, n, inside ? ior : 1. / ior);
+    path = inside ? length(u.eye.xyz - p) : 0.;
+    if (dot(rd, rd) < .1)
+        return vec3(0);
+    if (u.sim.y == 0) {
+        path += float(screenBits[pixel(ivec2(gl_GlobalInvocationID.xy))].y) / 1024.;
+        return absorb(behind(p + rd * .09, rd), path);
+    }
+    vec3 origin = p + rd * .35;
+    bool wet = !inside;
+    for (int layer = 0; layer < u.features.z; layer++) {
+        vec2 bounds = boxHit(origin, rd, vec3(0), TANK);
+        if (bounds.y <= 0.)
+            break;
+        float exitT = crossing(origin, rd, .02, bounds.y + .1, wet ? -1. : 1., 112);
+        if (exitT < 0.) {
+            if (wet)
+                path += max(.0, bounds.y);
+            break;
+        }
+        Hit stop = traceWorld(origin, rd, max(.02, exitT), false);
+        if (stop.index != -1) {
+            vec3 sn;
+            vec3 color = sceneColor(stop, origin, rd, sn);
+            if (wet)
+                path += stop.t;
+            return absorb(caustic(origin + rd * stop.t, color), path);
+        }
+        if (wet)
+            path += exitT;
+        origin += exitT * rd;
+        vec3 normal = surfaceNormal(origin);
+        if (dot(rd, normal) > 0.)
+            normal = -normal;
+        vec3 outRay = refract(rd, normal, wet ? ior : 1. / ior);
+        if (dot(outRay, outRay) < .1)
+            rd = reflect(rd, normal);
+        else {
+            rd = outRay;
+            wet = !wet;
+        }
+        origin += rd * .37;
+    }
+    return absorb(behind(origin, rd), path);
+}
+vec3 shadeWater(ivec2 q, vec4 hit, vec3 d, out float thickness) {
+    float depth = hit.w;
+    vec3 p = u.eye.xyz + d * depth;
+    vec3 n = norm(hit.xyz);
+    if (dot(n, n) < .1)
+        n = -d;
+    bool inside = u.sim.y != 0 && phi(u.eye.xyz) < 0.;
+    if (dot(n, d) > 0.)
+        n = -n;
+    vec3 r = reflect(d, n);
+    float fres = fresnel(-dot(n, d), u.optics.x);
+    if (inside) {
+        if (((q.x | q.y) & 7) == 0)
+            atomicAdd(state[kUnderwater], 1u);
+        if (dot(d, n) * dot(d, n) < 1. - 1. / sq(u.optics.x)) {
+            fres = 1.;
+            if (((q.x | q.y) & 7) == 0)
+                atomicAdd(state[kInternalReflections], 1u);
+        }
+    }
+    vec3 mirror = behind(p + r * .09, r);
+#ifdef FLAME_REFLECTION
+    if (r.y > 0. && !inside) {
+        // Short secondary integration makes the flame reflection move
+        // with both the surface normal and the actual reaction field.
+        vec3 glow = vec3(0);
+        float trans = 1., t = .3;
+        for (int k = 0; k < 14 && trans > .03; ++k) {
+            float ds = .7 + .19 * k;
+            vec3 uv = atlasUV(p + r * (t + .5 * ds), false);
+            t += ds;
+            if (uv.x < 0.)
+                continue;
+            vec4 gas = textureLod(gasTex, uv, 0);
+            vec4 chem = textureLod(chemTex, uv, 0);
+            glow += trans * ds * incandescence(gas, chem);
+            trans *= exp(-ds * u.volume.x * (.64 * gas.x + .175 * gas.w));
+        }
+        mirror = mirror * trans + glow;
+    }
+#endif
+    vec3 transmitted = waterPath(p, d, n, inside, thickness);
+    float sun = pow(sat(dot(r, u.sun.xyz)), 640.) * sunVisibility(p, n);
+    vec3 result = mix(transmitted, mirror, fres) + sun * u.sunColor.rgb * 2.4;
+    result += brdf(n, -d, u.sun.xyz, vec3(.08, .10, .13), .13, 0.) * u.sunColor.rgb * .25;
+    if (inside)
+        result = absorb(result, depth * .48);
+    if (u.options.y == 4)
+        result = n * .5 + .5;
+    if (u.options.y == 5)
+        result = vec3(.025, .6, 1.) * (1. - exp(-.06 * thickness));
+    return result;
+}
+// Thin clear casing. Each side is a parallel pair of air/glass interfaces.
+vec3 casing(vec3 p, vec3 d, float depth, vec3 color) {
+    bool cup = sceneID == Tap;
+    vec3 lo = vec3(-.23, 0., -.23), hi = vec3(96.23, 43., 64.23);
+    vec2 bounds = boxHit(p, d, lo, hi);
+    float t = bounds.x;
+    if (cup) {
+        vec2 v = p.xz - vec2(48, 32);
+        float a = dot(d.xz, d.xz), b = dot(d.xz, v), disc = b * b - a * (dot(v, v) - sq(17.8));
+        if (disc <= 0.)
+            return color;
+        t = (-b - sqrt(disc)) / max(a, 1e-6);
+    } else if (bounds.x > bounds.y)
+        return color;
+    if (t < 0. || t > depth)
+        return color;
+    vec3 h = p + d * t;
+    float height = cup ? 34. : 43.;
+    if (h.y < 0. || h.y > height - .001)
+        return color;
+    vec2 k = abs(h.xz - vec2(48, 32));
+    vec3 n = cup                                   ? norm(vec3(h.x - 48., 0, h.z - 32.))
+             : abs(k.x - 48.23) < abs(k.y - 32.23) ? vec3(sign(h.x - 48.), 0, 0)
+                                                   : vec3(0, 0, sign(h.z - 32.));
+    float edge = cup ? abs(h.y - height) : min(abs(h.y - height), max(abs(k.x - 48.23), abs(k.y - 32.23)));
+    float weight = .62 * fresnel(-dot(d, n), 1.52);
+    vec3 refl = ibl(reflect(d, n), .075);
+    color = mix(color * vec3(.94, .987, .981), refl, weight);
+    return color + vec3(.35, .63, .71) * exp(-edge * 4.);
+}
+void main() {
+    ivec2 q = ivec2(gl_GlobalInvocationID.xy);
+#ifdef PASS_focus
+    focusSun(q);
+#elif defined(PASS_blurFlux)
+    imageStore(lightFlux, q, vec4(poolLighting(q), 0, 1));
+#else
+    if (any(greaterThanEqual(q, viewport)))
+        return;
+    vec3 d = primary(q);
+    vec4 geo = imageLoad(geometry, q);
+    vec4 hit = imageLoad(waterHit, q);
+    float path = 0.;
+    float depth = geo.w;
+    vec3 p = u.eye.xyz + d * geo.w;
+    vec3 c = caustic(p, imageLoad(baseColor, q).rgb);
+    if (hit.w > .05 && hit.w < geo.w) {
+        depth = hit.w;
+        c = shadeWater(q, hit, d, path);
+    } else if (u.sim.y != 0 && phi(u.eye.xyz) < 0.)
+        c = absorb(c, geo.w);
+    if ((sceneID == Tank || sceneID == Tap) && u.options.y == 0)
+        c = casing(u.eye.xyz, d, depth, c);
+    if (u.white.x > 0.) {
+        uvec2 white = whiteScreen[pixel(q)];
+        int kind = int(white.y & 7u);
+        vec3 foam = kind == 3 ? vec3(.29, .56, .72) : kind == 4 ? vec3(.65, .85, 1.) : vec3(.92, .98, 1.);
+        float opacity = 1. - exp(-float(white.x) / 1024.);
+        if (u.options.y == 7)
+            c = opacity * (kind == 1   ? vec3(.31, .9, 1.)
+                           : kind == 2 ? vec3(1)
+                           : kind == 3 ? vec3(.12, .31, 1.)
+                                       : vec3(1, .54, .26));
+        else if (u.options.y == 0)
+            c = mix(c, foam * min(vec3(1.6), .52 + .20 * u.sunColor.rgb), opacity);
+    }
+    if (u.options.y == 13 && hit.w > .05) {
+        float heat = textureLod(dataTex, (u.eye.xyz + d * hit.w) / TANK, 0).y;
+        c = mix(vec3(.02, .27, .73), vec3(2., .27, .02), smoothstep(.13, 1., heat));
+    }
+    if (u.options.y == 6)
+        c = vec3(textureLod(causticTex, (q + .5) / viewport, 0).x);
+    imageStore(litSurface, q, vec4(c, depth));
+    imageStore(radiance, q, vec4(c, depth));
+    imageStore(distances, q, vec4(path, hit.w, 0, 0));
+#endif
+}

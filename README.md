@@ -1,19 +1,61 @@
 # Fluid Simulation Lab
 
-用 C++20 和 Vulkan 1.3 编写的实时流体实验室。默认启动 **水、火与蒸汽双向耦合**。F5 在多相耦合与三维烟雾间切换，F4 在水体与三维烟雾间切换，F3 在火焰与三维烟雾间切换，F2 在二维彩烟与当前三维模式间切换。五种模式分别保存模拟场和参数，仅当前模式推进。
+用 C++20 和 Vulkan 1.3 编写的 GPU 实时流体实验室。默认进入 **Studio 三维实验室**，提供 21 个水、烟、火焰、刚体、相变和光照场景。原有五种经典模式继续可用。
+
+![Studio 实机画面包含溃坝、篝火、油面燃烧和沸腾冷凝](docs/images/studio.jpg)
 
 ## 在 Windows 上运行
 
-需要 Visual Studio 的 x64 C++ 桌面工具和 CMake 工具、CMake 3.24 以上、Ninja、Vulkan SDK 1.3（含 glslc）、支持 Vulkan 1.3 的显卡和微软雅黑字体。多相模式需要每个计算阶段至少支持 19 个存储图像、3 个存储缓冲区和 5 个组合图像采样器。用 PowerShell 在项目根目录执行以下命令。
+需要 Visual Studio 的 x64 C++ 桌面工具和 CMake 工具、CMake 3.24 以上、Ninja、Vulkan SDK 1.3（含 glslc）、支持 Vulkan 1.3 的显卡和微软雅黑字体。Studio 使用 57 个存储图像、31 个存储缓冲区和 31 个组合图像采样器。硬件光线查询和双队列均有备用路径。用 PowerShell 在项目根目录执行以下命令。
 
 ```powershell
 .\build.ps1
 .\build\FluidLab.exe
 ```
 
-第一次配置会从 GitHub 获取 GLFW 3.4 和 Dear ImGui 1.91.9b。离线时可将相同的官方源码压缩包放在 `build/glfw.zip` 与 `build/imgui.zip`，CMake 会核对 SHA-256。运行时保留 exe 同级的 `shaders/` 目录。默认优先使用 Immediate 呈现模式，启动参数 `--vsync` 可改为 FIFO。
+第一次配置会从 GitHub 获取 GLFW 3.4、Dear ImGui 1.91.9b、GLM 1.0.1、cgltf 1.15 和固定版本的 stb。离线时可把 [CMakeLists.txt](CMakeLists.txt) 指定的源码包依次保存为 `build/glfw.zip`、`build/imgui.zip`、`build/glm.zip`、`build/cgltf.zip` 和 `build/stb.zip`。CMake 会核对 SHA-256。运行时保留 exe 同级的 `shaders/` 目录。默认优先使用 Immediate 呈现模式，启动参数 `--vsync` 可改为 FIFO。
 
-## 多相流体耦合（默认或 `--coupled`）
+## Studio 实验室（M10～M20）
+
+默认场景是「溃坝回卷」。点左侧场景列表切换实验，滚动中间的参数区可以展开实时预算、流体参数、照明和计时。按 **Tab** 可以隐藏界面，**F1** 在 Studio 和经典模式之间切换。切换这两个入口会重新初始化实验。
+
+```powershell
+.\build\FluidLab.exe --scene dam
+.\build\FluidLab.exe --scene tank --quality cinema
+.\build\FluidLab.exe --scene dam --quality cinema --particles 8388608 --dynamic --adaptive-particles
+.\build\FluidLab.exe --scene falls --surface sdf
+.\build\FluidLab.exe --scene smoke --gas-size 256
+.\build\FluidLab.exe --scene camp
+.\build\FluidLab.exe --scene quench
+.\build\FluidLab.exe --scene boil
+.\build\FluidLab.exe --help
+```
+
+| 操作 | Studio 中的作用 |
+| --- | --- |
+| 左右方向键、空格、N、R | 切换实验、暂停或继续、单步、重置 |
+| 左键拖动、滚轮、右键拖动 | 旋转、缩放、搅动液体或注入气体 |
+| F、WASD、Q/E、Shift | 自由相机、沿视线和侧向移动、下降或上升、加速 |
+| G、C、I、H、O | 开关注水、相间耦合、持续引火、加热器、供氧 |
+| Tab、F1、Esc | 隐藏面板、切换经典模式、退出 |
+
+「水枪灭火」在点火约 1.65 秒后放水。按 G 停水，继续观察干燥和带引火源的复燃。按 C 关闭耦合后按 R 重置，再对比燃烧速率。画质档位会重建资源并重置实验，「实时预算」中的动态分辨率和自适应粒子可独立开启。
+
+建议先用默认的 1080p 实时档。1440p 高画质档默认分配 419 万个主粒子。最高粒子数或 384³ 气体网格下，开启动态预算能减轻瞬时负载，同时会改变内部画面尺寸、活跃粒子数或气体网格。实际开销取决于流体分布和当前场景。
+
+查看[场景、实现与限制](docs/M10-M20.md)和[实机验收](docs/M10-M20-validation.md)。下面的命令在有显示驱动的本机依次运行隐藏窗口，输出保存在 `artifacts/`，需要 Python 3.10 以上。
+
+```powershell
+python tools/verify_studio.py --only tank camp quench uncoupled
+python tools/verify_studio.py --group acceptance
+python tools/verify_studio.py --group performance
+```
+
+## 经典模式（M0～M9）
+
+使用 `--coupled`、`--water`、`--fire`、`--3d`、`--2d` 可直接启动对应模式。F5 在多相耦合与三维烟雾间切换，F4 在水体与三维烟雾间切换，F3 在火焰与三维烟雾间切换，F2 在二维彩烟与当前三维模式间切换。五种模式分别保存模拟场和参数，仅当前模式推进。
+
+## 多相流体耦合（`--coupled`）
 
 默认进入「溃坝灭火」。水柱保持约 1.65 秒，待火焰发展后自动放水。按 C 关闭耦合，再按 R 从头观察同一场景。按 4 可以透过水面看燃烧速率，便于区分水面遮挡和真正的燃烧抑制。重新按 C 和 R 恢复耦合实验。
 
@@ -88,13 +130,13 @@
 
 先关闭持续喷射并按 R，画一条曲线，再右键横扫它。恢复喷射后，让圆盘挡住中间喷流，暂停并在视图 4 和 5 间切换。橙色表示正值，蓝色表示负值，两张图采用不同显示增益，定量对比用验收输出的 RMS。速度图的色相表示方向，亮度表示速度大小。涡量图显示本步施加外力前的旋度。
 
-## 性能优化与对比
+## 经典模式的性能优化与对比
 
 M9 保留现有粒子数、模拟网格、压力迭代和显示分辨率。水体与多相模式按空间分块，在工作组内累积粒子贡献。三维烟雾、火焰与多相模式跳过不影响画面的空体积。二维压力求解复用本步的障碍物边界。暂停后仍可旋转、缩放和切换视图，画面不变时复用上一帧结果。
 
 [性能与画面对照](docs/M9.md) 列出了五种模式的实机基线、显存开销与复测方法。[对比脚本](tools/compare_performance.py) 可从两轮验收文件计算整帧、GPU 分阶段时间和固定帧画面误差。
 
-## 代码导航
+## 经典模式代码导航
 
 - [Vulkan 与窗口](src/gpu.cpp) 管理动态渲染、交换链、同步、时间戳和按需读回。
 - [流体调度](src/fluid.cpp) 管理存储图像和描述符。每帧依次平流速度、计算旋度、施加外力、求散度、解压力、投影、输运和校正烟雾、生成可视化图像。
@@ -109,7 +151,7 @@ M9 保留现有粒子数、模拟网格、压力迭代和显示分辨率。水�
 
 交互运行使用有上限的实际帧间隔。二维验收和录制固定每步 1⁄120 秒。二维网格描述单位正方形，行号向下增加。速度图像存储每格右面和下面的法向速度，左边界与上边界为零。压力和散度采用吸收网格间距等因子的离散量，适合图形实验。十张场图的有效载荷约 84 MiB，另有驱动分配、字体、交换链等开销。
 
-## 复现实机验收
+## 复现经典模式实机验收
 
 ```powershell
 .\build\FluidLab.exe --coupled --validate --accept artifacts/m9-validation-coupled

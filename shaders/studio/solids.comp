@@ -1,0 +1,108 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+#include "solid.glsl"
+layout(local_size_x = 64) in;
+float segment2(vec3 p, vec3 d) {
+    vec3 r = p - d * sat(dot(p, d) / max(dot(d, d), 1e-12));
+    return dot(r, r);
+}
+float triDistance(vec3 p, vec3 a, vec3 b, vec3 c) {
+    vec3 u = b - a, v = c - b, w = a - c, n = norm(cross(u, v));
+    vec3 r = p - a, s = p - b, t = p - c;
+    if (min(dot(cross(u, r), n), min(dot(cross(v, s), n), dot(cross(w, t), n))) >= 0.)
+        return abs(dot(r, n));
+    return sqrt(min(segment2(r, u), min(segment2(s, v), segment2(t, w))));
+}
+void main() {
+    int i = int(gl_GlobalInvocationID.x);
+#ifdef PASS_voxelize
+    if (i >= u.options.z)
+        return;
+    Triangle tri = triangles[i];
+    if (tri.b.w < .5)
+        return;
+    vec3 a = tri.a.xyz / dx, b = tri.b.xyz / dx, c = tri.c.xyz / dx;
+    vec3 edge = min(min(a, b), c), top = max(max(a, b), c);
+    ivec3 lo = max(ivec3(floor(edge)) - 4, ivec3(0)), hi = min(ivec3(ceil(top)) + 4, L - 1);
+    vec3 n = cross(b - a, c - a);
+    // Exact narrow-band distances and signed winding at cell centres.
+    for (int z = lo.z; z <= hi.z; z++)
+        for (int y = lo.y; y <= hi.y; y++) {
+            vec2 p = vec2(y, z) + vec2(.500037, .499947);
+            if (abs(n.x) > 1e-7) {
+                vec2 v = p - a.yz;
+                float r = (v.x * (c.z - a.z) - v.y * (c.y - a.y)) / n.x;
+                float s = ((b.y - a.y) * v.y - (b.z - a.z) * v.x) / n.x;
+                if (r >= 0. && s >= 0. && r + s < 1.) {
+                    float hit = a.x + r * (b.x - a.x) + s * (c.x - a.x);
+                    int x = max(0, int(ceil(hit - .5)));
+                    if (x < L.x)
+                        atomicAdd(solidBins[2 * linearCell(ivec3(x, y, z)) + 1], n.x > 0. ? 1u : ~0u);
+                }
+            }
+            for (int x = lo.x; x <= hi.x; x++) {
+                ivec3 cell = ivec3(x, y, z);
+                float dist = triDistance(vec3(cell) + .5, a, b, c);
+                atomicMin(solidBins[2 * linearCell(cell)], floatBitsToUint(dist));
+            }
+        }
+#elif defined(PASS_signDistance)
+    if (i >= L.y * L.z)
+        return;
+    int winding = 0;
+    for (int x = 0; x < L.x; x++) {
+        ivec3 c = ivec3(x, i % L.y, i / L.y);
+        int base = 2 * linearCell(c);
+        winding += int(solidBins[base + 1] + 1u);
+        float d = min(4., uintBitsToFloat(min(solidBins[base], floatBitsToUint(4.)))) * dx;
+        if (winding != 0)
+            d = -d;
+        if (sceneID == Tap) {
+            vec3 p = cellPosition(c);
+            d = min(d, max(abs(length(p.xz - vec2(48, 32)) - 17.) - .78, p.y - 34.));
+        }
+        imageStore(solidField, c, vec4(d));
+    }
+#elif defined(PASS_bodyReset)
+    if (i != 0)
+        return;
+    Body b;
+    b.center = sceneID == Wheel ? vec4(48, 22, 32, 1) : vec4(49, 32, 31, 1);
+    b.velocity = vec4(0);
+    b.quaternion = vec4(0, 0, 0, 1);
+    b.spin = vec4(0);
+    b.halfSize = vec4(8, 7, 8, 8. * 16. * 14. * 16. * u.body.w);
+    obstacles[0] = b;
+#elif defined(PASS_bodyStep)
+    if (i != 0 || !activeBody())
+        return;
+    vec3 impulse = vec3(transactions[0], transactions[1], transactions[2]) / 128.;
+    vec3 torque = vec3(transactions[3], transactions[4], transactions[5]) / 8.;
+    Body b = obstacles[0];
+    if (sceneID == Wheel) {
+        b.spin.z += torque.z / 310000.;
+        b.spin.z = mix(b.spin.z, -u.body.y, 1. - exp(-u.body.x * duration));
+        b.spin.xy = vec2(0);
+    } else {
+        b.velocity.xyz += impulse / b.halfSize.w;
+        b.velocity.y -= 156.96 * duration;
+        b.velocity.xyz *= exp(-.43 * duration);
+        b.center.xyz += clamp(b.velocity.xyz, vec3(-60), vec3(60)) * duration;
+        b.spin.xyz += torque / (b.halfSize.w * 42.);
+        b.spin.xyz *= exp(-1.8 * duration);
+        vec3 h = b.halfSize.xyz;
+        vec3 r = abs(rotateQ(b.quaternion, X * h.x)) + abs(rotateQ(b.quaternion, Y * h.y)) +
+                 abs(rotateQ(b.quaternion, Z * h.z));
+        for (int axis = 0; axis < 3; axis++) {
+            if (b.center[axis] < r[axis] || b.center[axis] > TANK[axis] - r[axis]) {
+                b.velocity[axis] *= -.2;
+                b.center[axis] = clamp(b.center[axis], r[axis], TANK[axis] - r[axis]);
+            }
+        }
+    }
+    b.spin.xyz = clamp(b.spin.xyz, vec3(-4.5), vec3(4.5));
+    b.quaternion = normalize(b.quaternion + .5 * duration * multiplyQ(vec4(b.spin.xyz, 0.), b.quaternion));
+    obstacles[0] = b;
+#endif
+}

@@ -174,7 +174,7 @@ bool Acceptance::report(const Gpu& gpu) {
     std::ofstream out(folder / "timings.csv");
     out << "frame,wall_ms";
     for (int i = 0; i < Stages; ++i)
-        out << "," << (water ? liquidNames[i] : stageNames[i]);
+        out << "," << (coupled ? phaseNames[i] : water ? liquidNames[i] : stageNames[i]);
     out << ",render\n";
     double sum = 0;
     for (size_t i = 0; i < frameMs.size(); i++) {

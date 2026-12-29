@@ -1,10 +1,10 @@
 # Fluid Simulation Lab
 
-用 C++20 和 Vulkan 1.3 编写的实时流体实验室。默认启动 **百万粒子 FLIP 水体**。F4 在水体与三维烟雾间切换，F3 在火焰与三维烟雾间切换，F2 在二维彩烟与当前三维模式间切换。四种模式分别保存模拟场和参数，仅当前模式推进。
+用 C++20 和 Vulkan 1.3 编写的实时流体实验室。默认启动 **水、火与蒸汽双向耦合**。F5 在多相耦合与三维烟雾间切换，F4 在水体与三维烟雾间切换，F3 在火焰与三维烟雾间切换，F2 在二维彩烟与当前三维模式间切换。五种模式分别保存模拟场和参数，仅当前模式推进。
 
 ## 在 Windows 上运行
 
-需要 Visual Studio 的 x64 C++ 桌面工具和 CMake 工具、CMake 3.24 以上、Ninja、Vulkan SDK 1.3（含 glslc）、支持 Vulkan 1.3 的显卡和微软雅黑字体。用 PowerShell 在项目根目录执行以下命令。
+需要 Visual Studio 的 x64 C++ 桌面工具和 CMake 工具、CMake 3.24 以上、Ninja、Vulkan SDK 1.3（含 glslc）、支持 Vulkan 1.3 的显卡和微软雅黑字体。多相模式需要每个计算阶段至少支持 22 个存储图像描述符。用 PowerShell 在项目根目录执行以下命令。
 
 ```powershell
 .\build.ps1
@@ -13,7 +13,24 @@
 
 第一次配置会从 GitHub 获取 GLFW 3.4 和 Dear ImGui 1.91.9b。离线时可将相同的官方源码压缩包放在 `build/glfw.zip` 与 `build/imgui.zip`，CMake 会核对 SHA-256。运行时保留 exe 同级的 `shaders/` 目录。默认优先使用 Immediate 呈现模式，启动参数 `--vsync` 可改为 FIFO。
 
-## FLIP 液体与水面（默认或 `--water`）
+## 多相流体耦合（默认或 `--coupled`）
+
+默认进入「溃坝灭火」。水柱保持约 1.65 秒，待火焰发展后自动放水。按 C 关闭耦合，再按 R 从头观察同一场景。按 4 可以透过水面看燃烧速率，便于区分水面遮挡和真正的燃烧抑制。重新按 C 和 R 恢复耦合实验。
+
+「落水扑火」从高处释放水块，水穿过火焰并在池底摊开。水层变薄、热源仍打开时，局部火焰可能重新出现。「热喷流」从浅水池下方持续注热和喷气。把动量交换调到 0 再重置，可以观察保留蒸发、去掉两相拖曳后的差异。按 F 关闭热源，余热耗散后蒸发会逐步停止。
+
+| 操作 | 效果 |
+| --- | --- |
+| C / F | 开关双向耦合 / 开关燃料与引火或水下热喷嘴 |
+| G | 立即放水。关闭自动放水并按 R 后，可手动决定释放时刻 |
+| 左键拖动 / 滚轮 / 右键拖动 | 旋转 / 缩放 / 搅动已释放的水体 |
+| 空格 / N / R | 暂停或继续 / 两相一起推进 1⁄60 秒 / 重置当前场景 |
+| 1 / 2 / 3 | 综合画面 / 蒸汽浓度 / 气相温度 |
+| 4 / 5 / 6 | 燃烧速率 / 蒸发速率 / 两相交换的冲量 |
+
+开关和滑块调整后保留当前流场。需要同条件对比时请重置。蒸汽消光只改变画面，蒸发系数和动量交换会改变模拟。
+
+## FLIP 液体与水面（`--water`）
 
 启动后可以看到左侧水柱坍塌、冲向对岸并回卷。选择「双向对撞」观察水流在中央相遇，选择「水槽落块」观察高处水块落入浅水池。切换或重新点击预设会重新布置粒子并复位相机。右键划过水面能把水挑起并沿拖动方向推动。
 
@@ -75,6 +92,7 @@
 
 - [Vulkan 与窗口](src/gpu.cpp) 管理动态渲染、交换链、同步、时间戳和按需读回。
 - [流体调度](src/fluid.cpp) 管理存储图像和描述符。每帧依次平流速度、计算旋度、施加外力、求散度、解压力、投影、输运和校正烟雾、生成可视化图像。
+- [两相耦合](shaders/phases.glsl) 在液体网格上求解气相速度、烟尘、热量、燃料与蒸汽，逐格传递冲量和蒸发质量。[耦合渲染](shaders/phase_render.glsl) 按水面深度积分火焰与烟汽。[验收代码](src/phase_acceptance.cpp) 包含关闭耦合、关闭拖曳、关热源和质量收支对照。
 - [液体模拟](shaders/water.comp) 在 96 × 80 × 64 的 MAC 网格与 1,048,576 个粒子间传递速度，包含自由表面压力求解、密度修正和槽壁碰撞。[水体渲染](shaders/surface.glsl) 在 1024² 屏幕空间累积深度与厚度，重建法线并计算菲涅耳反射、折射、吸收与泡沫。数值与交互检查见[水体验收代码](src/water_acceptance.cpp)。
 - [燃烧反应](shaders/combustion.glsl) 将烟尘、余热、未燃燃料和燃烧速率存入四通道浮点场，另存固定燃料床的余热。[火焰渲染](shaders/fire_render.glsl) 将自发光、烟尘消光和近似火光照明积分到 HDR 图，提取辉光并做色调映射。燃烧模式按需分配约 236.5 MiB 图像有效载荷。
 - [三维模拟](shaders/volume.comp) 在单位立方体上求解，Y 轴向上，速度按三个正向面存储。密度和温度共用双通道浮点纹理。压力采用六邻域加权 Jacobi，默认 36 次迭代。
@@ -88,18 +106,19 @@
 ## 复现实机验收
 
 ```powershell
-.\build\FluidLab.exe --water --validate --accept artifacts/m7-validation
-.\build\FluidLab.exe --water --accept artifacts/m7-release
-.\build\FluidLab.exe --fire --validate --accept artifacts/m7-fire
-.\build\FluidLab.exe --3d --validate --accept artifacts/m7-3d
-.\build\FluidLab.exe --2d --validate --accept artifacts/m7-2d
+.\build\FluidLab.exe --coupled --validate --accept artifacts/m8-validation
+.\build\FluidLab.exe --coupled --accept artifacts/m8-release
+.\build\FluidLab.exe --water --validate --accept artifacts/m8-water
+.\build\FluidLab.exe --fire --validate --accept artifacts/m8-fire
+.\build\FluidLab.exe --3d --validate --accept artifacts/m8-3d
+.\build\FluidLab.exe --2d --validate --accept artifacts/m8-2d
 ```
 
-每条命令在隐藏的 GLFW 窗口中提交 1,800 帧，输出 PPM 截图和逐帧 timings.csv。验证需要 SDK 中的 Khronos 验证层。检查失败会返回非零退出码。性能另按采样结果评估。水体前 1,000 帧、火焰前 1,100 帧、三维烟雾前 700 帧包含固定步长和模式切换测试，后续使用实际帧间隔。详见 [M6–M7 实机验收](docs/M6-M7.md)、[M5 实机验收](docs/M5.md)、 [M3–M4 实机验收](docs/M3-M4.md) 和 [M0–M2 实机验收](docs/M0-M2.md)。
+每条命令在隐藏的 GLFW 窗口中提交 1,800 帧，输出 PPM 截图和逐帧 timings.csv。验证需要 SDK 中的 Khronos 验证层。检查失败会返回非零退出码。性能另按采样结果评估。多相耦合前 1,570 帧、水体前 1,000 帧、火焰前 1,100 帧、三维烟雾前 700 帧包含固定步长和模式切换测试，后续使用实际帧间隔。详见 [M8 实机验收](docs/M8.md)、[M6–M7 实机验收](docs/M6-M7.md)、[M5 实机验收](docs/M5.md)、 [M3–M4 实机验收](docs/M3-M4.md) 和 [M0–M2 实机验收](docs/M0-M2.md)。
 
-以下命令录制 10 秒水体演示，每两步采集一帧。将 `--water` 替换为 `--fire`、`--3d` 或 `--2d` 可录制其他模式。300 张临时 PPM 约占 1 GB，FFmpeg 仅用于编码回放。
+以下命令录制 10 秒多相耦合演示，每两步采集一帧。将 `--coupled` 替换为 `--water`、`--fire`、`--3d` 或 `--2d` 可录制其他模式。300 张临时 PPM 约占 1 GB，FFmpeg 仅用于编码回放。
 
 ```powershell
-.\build\FluidLab.exe --water --record build/capture
+.\build\FluidLab.exe --coupled --record build/capture
 ffmpeg -framerate 30 -i "build/capture/take-%d.ppm" -c:v libx264 -crf 16 -pix_fmt yuv420p build/FluidLab.mp4
 ```

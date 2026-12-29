@@ -1,6 +1,6 @@
 #version 460
 #extension GL_GOOGLE_include_directive : require
-#if defined(PASS_clearGrid) || defined(PASS_normalize) || defined(PASS_flux) || defined(PASS_poisson) || defined(PASS_gradient)
+#if defined(PASS_clearGrid) || defined(PASS_normalize) || defined(PASS_flux) || defined(PASS_poisson) || defined(PASS_gradient) || defined(PASS_interact) || defined(PASS_gasDiv) || defined(PASS_gasSolve) || defined(PASS_gasProject)
 layout(local_size_x=8, local_size_y=8, local_size_z=4) in;
 #else
 layout(local_size_x=16, local_size_y=16) in;
@@ -26,9 +26,9 @@ layout(push_constant) uniform Controls {
     float gravity, flip, foam, absorption;
     float dt, time, smoothing, brush;
     float refraction;
-    float pad0, pad1, pad2;
-    vec4 pad3;
-    int stroke, mode, preset, pad4;
+    float dragRate, evaporation, power;
+    vec4 optical;
+    int stroke, mode, preset, flags;
     float yaw, pitch, distanceToTarget;
 } u;
 const ivec3 size = ivec3(96,80,64);
@@ -46,7 +46,7 @@ int readSum(ivec3 p,int i){return imageLoad(accum,slab(p,i)).x;}
 
 // Integer scatter avoids a float atomic extension. Each component lives at
 // its own positive MAC face. The fourth stencil estimates cell-centred mass.
-void deposit(vec3 p,float speed,int channel){
+void deposit(vec3 p,float speed,int channel,float particleMass){
     ivec3 base=ivec3(floor(p));
     vec3 f=fract(p);
     for(int i=0;i<8;i++){
@@ -54,7 +54,7 @@ void deposit(vec3 p,float speed,int channel){
         ivec3 cell=base+d;
         if(!inside(cell)) continue;
         vec3 w=mix(1.-f,f,vec3(d));
-        int weight=int(round(w.x*w.y*w.z*4096.));
+        int weight=int(round(w.x*w.y*w.z*4096.*particleMass));
         if(channel<3){
             imageAtomicAdd(accum,slab(cell,channel),int(round(speed*weight)));
             imageAtomicAdd(accum,slab(cell,channel+3),weight);
@@ -76,11 +76,17 @@ float divergence(ivec3 c){
     return v.x+v.y+v.z;
 }
 #include "surface.glsl"
+#ifdef PHASES
+#include "phases.glsl"
+#endif
 void main(){
     ivec3 c=ivec3(gl_GlobalInvocationID);
     ivec2 q=c.xy;
 #ifdef PASS_seed
     int i=q.x+1024*q.y;
+#ifdef PHASES
+    if((u.preset==1 && i>=262144) || (u.preset==2 && i>=786432))return;
+#endif
     // Two samples per axis. The splash pool holds 3/4 of the particles.
     vec3 p=vec3(i%64,(i/64)%128,i/8192);
     if(u.preset==1) p=vec3(i%32+(i>=524288?160:0),(i/32)%128,(i/4096)%128);
@@ -88,11 +94,18 @@ void main(){
         if(i<786432) p=vec3(i%192,(i/192)%32,i/6144);
         else p=vec3(i%64+64,(i/64)%64+84,(i/4096)%64+32);
     }
+#ifdef PHASES
+    if(u.preset==1)p=vec3(i%64+64,(i/64)%64+88,i/4096+32);
+#endif
     // Break perfect symmetry without changing the particle count.
     uvec3 h=uvec3(i)*uvec3(2654435761u,1664525u,2246822519u);
     h=(h^(h>>16))*2246822519u;
     p=(p+.5)*.5+(vec3(h&65535u)/65535.-.5)*.09;
+#ifdef PHASES
+    if(u.preset==0){
+#else
     if(u.preset!=2){
+#endif
         // Widen and lower the release, keeping the same volume. A gently
         // curved front lets different parts of the wave hit at different times.
         float stretch=1.35+.075*sin(.17*p.z)+.045*cos(.31*p.z);
@@ -107,13 +120,20 @@ void main(){
 #elif defined(PASS_clearGrid)
     for(int i=0;i<8;i++) imageStore(accum,slab(c,i),ivec4(0));
 #elif defined(PASS_scatter)
-    vec3 p=imageLoad(positions,q).xyz;
+    vec4 particle=imageLoad(positions,q);
+    vec3 p=particle.xyz;
+    float mass=particle.w;
+    if(mass<=0.)return;
     vec3 v=imageLoad(speeds,q).xyz;
+#ifdef PHASES
+    imageAtomicAdd(accum,slab(ivec3(p),6),int(round(mass*65536.)));
+#else
     imageAtomicAdd(accum,slab(ivec3(p),6),1);
-    deposit(p-vec3(1,.5,.5),v.x,0);
-    deposit(p-vec3(.5,1,.5),v.y,1);
-    deposit(p-vec3(.5,.5,1),v.z,2);
-    deposit(p-.5,0,3);
+#endif
+    deposit(p-vec3(1,.5,.5),v.x,0,mass);
+    deposit(p-vec3(.5,1,.5),v.y,1,mass);
+    deposit(p-vec3(.5,.5,1),v.z,2,mass);
+    deposit(p-.5,0,3,mass);
 #elif defined(PASS_normalize)
     vec3 v=vec3(readSum(c,0),readSum(c,1),readSum(c,2))/
            max(vec3(1),vec3(readSum(c,3),readSum(c,4),readSum(c,5)));
@@ -132,6 +152,12 @@ void main(){
         vec3 drag=axes*vec3(u.delta*vec2(1,-1)*depth/focus,0);
         v+=influence*(min(u.dt*11.,1.)*vec3(0,58,0)+clamp(drag*6.,-30.,30.));
     }
+#ifdef PHASES
+    imageStore(gasRhs,c,vec4(outflowLimit(c)));
+    // The second pressure buffer is free until gas projection.
+    imageStore(gasScratch,c,vec4(length(airCurl(c))));
+    if(held())v=vec3(0);
+#endif
     bool wet=readSum(c,6)>0;
     if(!wet)imageStore(pressure,c,vec4(0));
     imageStore(newMAC,c,vec4(v*openFace,float(wet)));
@@ -154,7 +180,16 @@ void main(){
     v.xyz+=(at(c)-vec3(at(c+X),at(c+Y),at(c+Z)))*vec3(lessThan(c,size-1));
     imageStore(newMAC,c,v);
 #elif defined(PASS_gather)
-    vec3 p=imageLoad(positions,q).xyz;
+    vec4 particle=imageLoad(positions,q);
+    vec3 p=particle.xyz;
+    if(particle.w<=0.)return;
+#ifdef PHASES
+    particle.w*=1.-imageLoad(exchangeField,ivec3(p)).w;
+    if(held()){
+        imageStore(positions,q,particle);
+        return;
+    }
+#endif
     vec4 prev=imageLoad(speeds,q);
     vec3 pic=sampleMAC(afterGrid,p);
     vec3 flip=prev.xyz+pic-sampleMAC(beforeGrid,p);
@@ -175,8 +210,18 @@ void main(){
     float spray=1.-smoothstep(2.,6.,textureLod(beforeGrid,p/vec3(size),0).w);
     float foamSeed=max(impact,max(turbulence*2.,spray*length(v)*.72));
     float bubbles=max(prev.w*exp(-2.7*u.dt),smoothstep(16.,65.,foamSeed));
-    imageStore(positions,q,vec4(p,1));
+    imageStore(positions,q,vec4(p,particle.w));
     imageStore(speeds,q,vec4(v,bubbles));
+#elif defined(PASS_interact)
+    interact(c);
+#elif defined(PASS_gasDiv)
+    gasDiv(c);
+#elif defined(PASS_gasSolve)
+    solveAir(c);
+#elif defined(PASS_gasProject)
+    projectAir(c);
+#elif defined(PASS_compositePhases)
+    compositePhases(q);
 #else
     render(q);
 #endif

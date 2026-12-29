@@ -2,11 +2,16 @@
 // perspective projection. Reversed eye depth occupies the upper 24 bits.
 const float radius=.52;
 void splat(ivec2 q){
-    vec3 p=(imageLoad(positions,q).xyz-target)*camera();
+    vec4 particle=imageLoad(positions,q);
+    if(particle.w<=0.)return;
+    vec3 p=(particle.xyz-target)*camera();
     float z=u.distanceToTarget*96.-p.z;
     float scale=focus*screen/z;
     vec2 center=screen*.5+p.xy*vec2(1,-1)*scale-.5;
     float r=radius*scale;
+#ifdef PHASES
+    r*=pow(particle.w,1./3.);
+#endif
     ivec2 lo=max(ivec2(0),ivec2(ceil(center-r)));
     ivec2 hi=min(ivec2(screen-1.),ivec2(floor(center+r)));
     uint foam=uint(imageLoad(speeds,q).w*255.);
@@ -96,11 +101,13 @@ vec3 shade(ivec2 q){
     vec3 dy=-axes[1]*z/(screen*focus)+d*slope(q,Y.xy,z);
     vec3 n=normalize(cross(dy,dx));
     vec3 v=normalize(d);
+#ifndef PHASES
     if(u.mode==1) return vec3(.11,.55,.95)*pow(clamp(.55+(u.distanceToTarget*96.-readDepth(q).x)/115.,.01,1.),2.);
     if(u.mode==2) return vec3(.02,.53,.76)*(1.-exp(-.04*t));
     if(u.mode==3) return .5+.5*n;
     if(u.mode==4) return vec3(layer.y);
     if(u.mode==5) return vec3(.4,.8,1.)*fract(readDepth(q).x*.7);
+#endif
     vec3 r=reflect(v,n);
     vec3 transmitted=mix(v,refract(v,n,.7502),u.refraction);
     float path=clamp(hit.y/max(.02,-transmitted.y),0.,max(1.,t*1.4));

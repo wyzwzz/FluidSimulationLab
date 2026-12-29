@@ -304,8 +304,8 @@ struct Readback {
     VkBuffer buffer{};
     VkDeviceMemory memory{};
     size_t bytes{};
-    void copy(VkImage image, VkImageLayout layout, uint32_t w, uint32_t h, uint32_t stride,
-              uint32_t depth = 1) {
+    void copy(VkImage image, VkImageLayout layout, uint32_t w, uint32_t h, uint32_t stride, uint32_t depth = 1,
+              VkBuffer source = VK_NULL_HANDLE) {
         bytes = size_t(w) * h * depth * stride;
         VkBufferCreateInfo ci{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
         ci.size = bytes;
@@ -319,6 +319,16 @@ struct Readback {
                                                                     VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
         check(vkAllocateMemory(gpu.device, &ai, nullptr, &memory));
         check(vkBindBufferMemory(gpu.device, buffer, memory, 0));
+        if (source) {
+            VkMemoryBarrier barrier{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+            barrier.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+            barrier.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+            vkCmdPipelineBarrier(gpu.cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                                 0, 1, &barrier, 0, nullptr, 0, nullptr);
+            VkBufferCopy copyRegion{0, 0, bytes};
+            vkCmdCopyBuffer(gpu.cmd, source, buffer, 1, &copyRegion);
+            return;
+        }
         transition(gpu.cmd, image, layout, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
         VkBufferImageCopy region{};
         region.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
@@ -342,13 +352,13 @@ struct Readback {
     }
 };
 std::vector<unsigned char> Gpu::read(VkImage image, VkImageLayout layout, uint32_t w, uint32_t h,
-                                     uint32_t bytes, uint32_t depth) {
+                                     uint32_t bytes, uint32_t depth, VkBuffer source) {
     wait();
     check(vkResetCommandPool(device, pool, 0));
     VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
     check(vkBeginCommandBuffer(cmd, &bi));
     Readback rb{*this};
-    rb.copy(image, layout, w, h, bytes, depth);
+    rb.copy(image, layout, w, h, bytes, depth, source);
     check(vkEndCommandBuffer(cmd));
     VkSubmitInfo submit{VK_STRUCTURE_TYPE_SUBMIT_INFO};
     submit.commandBufferCount = 1;
@@ -430,6 +440,10 @@ Gpu::~Gpu() {
             ImGui::DestroyContext();
         }
         releaseSwap();
+        for (auto buffer : {bins, front, thickness}) {
+            vkDestroyBuffer(device, buffer.handle, nullptr);
+            vkFreeMemory(device, buffer.memory, nullptr);
+        }
         vkDestroyQueryPool(device, queries, nullptr);
         vkDestroyFence(device, fence, nullptr);
         vkDestroySemaphore(device, acquired, nullptr);

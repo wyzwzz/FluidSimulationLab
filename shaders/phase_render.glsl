@@ -1,3 +1,4 @@
+#include "skip.glsl"
 // March up to the water surface in eye-depth units. Diagnostics integrate
 // through the surface so exchange below the waterline remains visible.
 void compositePhases(ivec2 q){
@@ -24,7 +25,16 @@ void compositePhases(ivec2 q){
     vec3 sum=vec3(0);
     float trans=1.;
     const float stepSize=.76;
+    int left=0;
     for(float t=start;t<end && trans>.005;t+=stepSize){
+        if(u.mode==0 && left--==0){
+            if(emptySegment(eye+dir*(t+4.*stepSize))){
+                for(int j=1;j<8;j++)t+=stepSize;
+                left=0;
+                continue;
+            }
+            left=7;
+        }
         float ds=min(stepSize,end-t);
         vec3 p=eye+dir*(t+jitter*ds);
         vec3 uv=p/vec3(size);

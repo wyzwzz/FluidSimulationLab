@@ -1,3 +1,4 @@
+#include "skip.glsl"
 // The predictor is dead after correction. Reuse its storage as a light volume.
 vec3 sun(){return normalize(vec3(sin(p.lightAngle),.87,cos(p.lightAngle)));}
 vec2 box(vec3 origin,vec3 dir){
@@ -105,7 +106,16 @@ void main(){
     float phase=.74+.26*.91/pow(1.09-.6*dot(rd,l),1.5);
     float ds=h*.83;
     float offset=noise(vec2(i));
+    int left=0;
     for(float t=start;t<end && trans>.006;t+=ds){
+        if(p.mode==0 && left--==0){
+            if(emptySegment((ro+rd*(t+4.*ds))*n)){
+                for(int j=1;j<8;j++)t+=ds;
+                left=0;
+                continue;
+            }
+            left=7;
+        }
         float stepLen=min(end-t,ds);
         vec3 pos=ro+rd*(t+offset*stepLen);
         vec2 light=textureLod(predictedTex,pos,0).rg;

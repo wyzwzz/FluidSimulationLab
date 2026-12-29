@@ -147,7 +147,16 @@ void main(){
     float jitter=fract(52.982*fract(dot(vec2(i),vec2(.06711056,.00583715))));
     float trans=1.;
     vec3 sum=vec3(0);
+    int left=0;
     for(float t=start;t<stop&&trans>.004;t+=ds){
+        if(p.mode==0 && left--==0){
+            if(emptySegment((ro+rd*(t+4.*ds))*n)){
+                for(int j=1;j<8;j++)t+=ds;
+                left=0;
+                continue;
+            }
+            left=7;
+        }
         float stepLen=min(ds,stop-t);
         vec3 pos=ro+rd*(t+jitter*stepLen);
         vec4 gas=textureLod(dyeTex,pos,0);

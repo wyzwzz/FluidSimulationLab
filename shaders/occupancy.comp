@@ -1,0 +1,32 @@
+#version 460
+// Reduce each 8^3 brick to one conservative visibility flag. Pressure
+// scratch is free after projection, including frames that only redraw.
+layout(local_size_x=8,local_size_y=8,local_size_z=4) in;
+#ifdef PHASES
+layout(binding=15,rgba32f) readonly uniform image3D gas;
+layout(binding=17,rgba32f) readonly uniform image3D air;
+layout(binding=23,r32f) writeonly uniform image3D mask;
+bool visible(ivec3 p){
+    vec4 v=imageLoad(gas,p);
+    return max(max(v.x,v.w),imageLoad(air,p).w)>.000019;
+}
+#else
+layout(binding=5,r32f) writeonly uniform image3D mask;
+#ifdef FIRE
+layout(binding=6,rgba32f) readonly uniform image3D gas;
+bool visible(ivec3 p){return any(greaterThan(imageLoad(gas,p),vec4(.000149)));}
+#else
+layout(binding=7,rg32f) readonly uniform image3D light;
+bool visible(ivec3 p){return imageLoad(light,p).y>.000099;}
+#endif
+#endif
+shared uint occupied;
+void main(){
+    if(gl_LocalInvocationIndex==0)occupied=0;
+    barrier();
+    ivec3 brick=ivec3(gl_WorkGroupID);
+    ivec3 p=brick*8+ivec3(gl_LocalInvocationID);
+    if(visible(p)||visible(p+ivec3(0,0,4)))atomicOr(occupied,1);
+    barrier();
+    if(gl_LocalInvocationIndex==0)imageStore(mask,brick,vec4(float(occupied)));
+}

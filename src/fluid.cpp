@@ -1,6 +1,8 @@
 #include "lab.hpp"
 #include <imgui_impl_vulkan.h>
+#include <algorithm>
 #include <fstream>
+#include <cstring>
 #include <stdexcept>
 
 namespace {
@@ -14,19 +16,13 @@ constexpr VkFormat volumeFormats[FieldCount] = {VK_FORMAT_R32G32B32A32_SFLOAT, V
                                                 VK_FORMAT_R32_SFLOAT,          VK_FORMAT_R32_SFLOAT,
                                                 VK_FORMAT_R32G32_SFLOAT,       VK_FORMAT_R32G32_SFLOAT,
                                                 VK_FORMAT_R32G32_SFLOAT,       VK_FORMAT_R8G8B8A8_UNORM};
-constexpr VkFormat waterFormats[LiquidFields] = {VK_FORMAT_R32G32B32A32_SFLOAT,
-                                                 VK_FORMAT_R32G32B32A32_SFLOAT,
-                                                 VK_FORMAT_R32_SINT,
-                                                 VK_FORMAT_R32G32_SFLOAT,
-                                                 VK_FORMAT_R32_SFLOAT,
-                                                 VK_FORMAT_R32_SFLOAT,
-                                                 VK_FORMAT_R32G32B32A32_SFLOAT,
-                                                 VK_FORMAT_R32G32B32A32_SFLOAT,
-                                                 VK_FORMAT_R32_UINT,
-                                                 VK_FORMAT_R8G8B8A8_UNORM,
-                                                 VK_FORMAT_R32_UINT,
-                                                 VK_FORMAT_R32G32_SFLOAT,
-                                                 VK_FORMAT_R32G32_SFLOAT};
+constexpr VkFormat waterFormats[LiquidFields] = {VK_FORMAT_R32G32B32A32_SFLOAT, VK_FORMAT_R32G32B32A32_SFLOAT,
+                                                 VK_FORMAT_UNDEFINED, // Accum uses a buffer
+                                                 VK_FORMAT_R32G32_SFLOAT,       VK_FORMAT_R32_SFLOAT,
+                                                 VK_FORMAT_R32_SFLOAT,          VK_FORMAT_R32G32B32A32_SFLOAT,
+                                                 VK_FORMAT_R32G32B32A32_SFLOAT, VK_FORMAT_UNDEFINED,
+                                                 VK_FORMAT_R8G8B8A8_UNORM,      VK_FORMAT_UNDEFINED,
+                                                 VK_FORMAT_R32G32_SFLOAT,       VK_FORMAT_R32G32_SFLOAT};
 constexpr Field sampled[] = {Velocity, Dye, Predictor};
 constexpr int baseBindings = FieldCount + int(std::size(sampled));
 constexpr Field fireImages[] = {Hdr, Glow, Hdr, Glow,
@@ -37,6 +33,19 @@ constexpr int gasSamplers = PhaseFields + 2;
 constexpr int maxBindings = gasSamplers + 2;
 constexpr int filteredGas[] = {Atmosphere, Air};
 static_assert(maxBindings >= fireBindings);
+void allocateBuffer(Gpu& gpu, StorageBuffer& buffer, VkDeviceSize bytes) {
+    VkBufferCreateInfo info{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
+    info.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT;
+    info.size = bytes;
+    check(vkCreateBuffer(gpu.device, &info, nullptr, &buffer.handle));
+    VkMemoryRequirements req;
+    vkGetBufferMemoryRequirements(gpu.device, buffer.handle, &req);
+    VkMemoryAllocateInfo alloc{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
+    alloc.allocationSize = req.size;
+    alloc.memoryTypeIndex = gpu.memoryType(req.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+    check(vkAllocateMemory(gpu.device, &alloc, nullptr, &buffer.memory));
+    check(vkBindBufferMemory(gpu.device, buffer.handle, buffer.memory, 0));
+}
 void barrier(VkCommandBuffer cmd, VkPipelineStageFlags src, VkPipelineStageFlags dst) {
     VkMemoryBarrier b{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
     b.srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT;
@@ -72,17 +81,43 @@ VkPipeline compile(Gpu& gpu, VkPipelineLayout layout, const fs::path& file) {
 } // namespace
 void Fluid::init(const fs::path& path) {
     auto device = gpu.device;
-    if (coupled && gpu.props.limits.maxPerStageDescriptorStorageImages < PhaseFields)
-        throw std::runtime_error("Multiphase mode requires 22 compute storage images");
+    if (coupled && gpu.props.limits.maxPerStageDescriptorStorageImages < PhaseFields - 3)
+        throw std::runtime_error("Multiphase mode requires 19 compute storage images");
+    auto bufferAt = [&](int i) -> StorageBuffer* {
+        if (!water)
+            return nullptr;
+        if (i == Accum)
+            return &gpu.bins;
+        if (i == Front)
+            return &gpu.front;
+        if (i == Thickness)
+            return &gpu.thickness;
+        return nullptr;
+    };
     const int imageCount = coupled ? int(PhaseFields)
                            : water ? int(LiquidFields)
                            : fire  ? FireFieldCount
                                    : FieldCount;
-    const int bindingCount = coupled ? maxBindings
-                             : water ? imageCount + 2
-                             : fire  ? fireBindings
-                                     : baseBindings;
+    const bool skipEmpty = coupled || (volume && !water);
+    const int regularBindings = coupled ? maxBindings
+                                : water ? imageCount + 2
+                                : fire  ? fireBindings
+                                        : baseBindings;
+    const int bindingCount = regularBindings + int(skipEmpty);
     for (int i = 0; i < imageCount; i++) {
+        if (auto* buffer = bufferAt(i)) {
+            // One list area reused by the grid (1024 entries per 4^3 tile)
+            // and screen (2048 per 16^2 tile) after gather.
+            constexpr size_t gridTiles = GridX * GridY * GridZ / 64;
+            constexpr size_t screenTiles = N * N / 256;
+            constexpr size_t counters = 8192;
+            static_assert(gridTiles <= counters && screenTiles <= counters);
+            constexpr size_t listWords = std::max(gridTiles * 1024, screenTiles * 2048);
+            constexpr size_t binWords = GridX * GridY * GridZ * 8 + counters + listWords;
+            if (!buffer->handle)
+                allocateBuffer(gpu, *buffer, sizeof(uint32_t) * (i == Accum ? binWords : N * N));
+            continue;
+        }
         auto& img = fields[i];
         VkImageCreateInfo info{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
         bool spatial = water ? (i < Positions || i >= Atmosphere) : volume && (i < Output || i == Hearth);
@@ -91,8 +126,7 @@ void Fluid::init(const fs::path& path) {
             info.format = i >= GasRhs       ? VK_FORMAT_R32_SFLOAT
                           : i >= Atmosphere ? VK_FORMAT_R32G32B32A32_SFLOAT
                                             : waterFormats[i];
-            info.extent =
-                spatial ? VkExtent3D{GridX, GridY, GridZ * (i == Accum ? 8u : 1u)} : VkExtent3D{N, N, 1};
+            info.extent = spatial ? VkExtent3D{GridX, GridY, GridZ} : VkExtent3D{N, N, 1};
         } else {
             info.format = i >= Hdr ? VK_FORMAT_R16G16B16A16_SFLOAT : volume ? volumeFormats[i] : formats[i];
             if (i == Hearth)
@@ -122,24 +156,33 @@ void Fluid::init(const fs::path& path) {
     si.addressModeU = si.addressModeV = si.addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
     check(vkCreateSampler(device, &si, nullptr, &sampler));
     texture = ImGui_ImplVulkan_AddTexture(sampler, fields[Output].view, VK_IMAGE_LAYOUT_GENERAL);
-    VkDescriptorSetLayoutBinding b[maxBindings]{};
+    VkDescriptorSetLayoutBinding b[maxBindings + 1]{};
     const auto isStorage = [&](int i) {
         return water ? i < int(LiquidFields) || (i >= gasBegin && i < gasSamplers)
                      : i < FieldCount || i == baseBindings + 4 || (i >= baseBindings && i < baseBindings + 2);
     };
     for (uint32_t i = 0; i < uint32_t(bindingCount); i++)
-        b[i] = {i, isStorage(i) ? VK_DESCRIPTOR_TYPE_STORAGE_IMAGE : VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+        b[i] = {i,
+                bufferAt(i)    ? VK_DESCRIPTOR_TYPE_STORAGE_BUFFER
+                : isStorage(i) ? VK_DESCRIPTOR_TYPE_STORAGE_IMAGE
+                               : VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
                 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
+    if (skipEmpty)
+        b[regularBindings] = {26, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_COMPUTE_BIT,
+                              nullptr};
     VkDescriptorSetLayoutCreateInfo bi{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
     bi.bindingCount = bindingCount;
     bi.pBindings = b;
     check(vkCreateDescriptorSetLayout(device, &bi, nullptr, &bindings));
+    uint32_t bufferCount = water ? 3u : 0u;
+    uint32_t setCount = water ? 2u : 4u;
     VkDescriptorPoolSize counts[] = {
-        {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 4u * uint32_t(imageCount)},
-        {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 4u * uint32_t(bindingCount - imageCount)}};
+        {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, setCount * (uint32_t(imageCount) - bufferCount)},
+        {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, setCount * uint32_t(bindingCount - imageCount)},
+        {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, setCount * bufferCount}};
     VkDescriptorPoolCreateInfo pi{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
-    pi.maxSets = 4;
-    pi.poolSizeCount = 2;
+    pi.maxSets = setCount;
+    pi.poolSizeCount = water ? 3 : 2;
     pi.pPoolSizes = counts;
     check(vkCreateDescriptorPool(device, &pi, nullptr, &pool));
     // Two independent flips: dye across frames and pressure across iterations.
@@ -153,11 +196,18 @@ void Fluid::init(const fs::path& path) {
             check(vkAllocateDescriptorSets(device, &ai, &set));
             for (int i = 0; i < bindingCount; i++) {
                 // Keep bindings 0..14 identical for the shared FLIP passes. Gas images follow the MAC samplers.
-                int f = coupled && i >= gasBegin ? (i < gasSamplers ? i - 2 : filteredGas[i - gasSamplers])
-                        : water                  ? (i < LiquidFields ? i : i - LiquidFields)
-                        : i >= baseBindings      ? int(fireImages[i - baseBindings])
-                        : i < FieldCount         ? i
-                                                 : int(sampled[i - FieldCount]);
+                int f = i;
+                if (i == regularBindings)
+                    f = coupled ? int(GasScratch) : int(Scratch);
+                else if (coupled && i >= gasBegin)
+                    f = i < gasSamplers ? i - 2 : filteredGas[i - gasSamplers];
+                else if (water) {
+                    if (i >= LiquidFields)
+                        f = i - LiquidFields;
+                } else if (i >= baseBindings)
+                    f = fireImages[i - baseBindings];
+                else if (i >= FieldCount)
+                    f = sampled[i - FieldCount];
                 if (p && (f == Pressure || f == Scratch))
                     f = Pressure + Scratch - f;
                 if (p && (f == GasPressure || f == GasScratch))
@@ -167,10 +217,15 @@ void Fluid::init(const fs::path& path) {
                 VkDescriptorImageInfo ii{sampler, fields[f].view, VK_IMAGE_LAYOUT_GENERAL};
                 VkWriteDescriptorSet w{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
                 w.dstSet = set;
-                w.dstBinding = i;
+                w.dstBinding = b[i].binding;
                 w.descriptorType = b[i].descriptorType;
                 w.descriptorCount = 1;
-                w.pImageInfo = &ii;
+                VkDescriptorBufferInfo biBuffer{};
+                if (auto* buffer = bufferAt(i)) {
+                    biBuffer = {buffer->handle, 0, VK_WHOLE_SIZE};
+                    w.pBufferInfo = &biBuffer;
+                } else
+                    w.pImageInfo = &ii;
                 vkUpdateDescriptorSets(device, 1, &w, 0, nullptr);
             }
         }
@@ -181,6 +236,16 @@ void Fluid::init(const fs::path& path) {
     li.pushConstantRangeCount = 1;
     li.pPushConstantRanges = &range;
     check(vkCreatePipelineLayout(device, &li, nullptr, &layout));
+    if (skipEmpty)
+        occupancy = compile(gpu, layout,
+                            path / (coupled ? "occupancy-PHASES.spv"
+                                    : fire  ? "occupancy-FIRE.spv"
+                                            : "occupancy-SMOKE.spv"));
+    if (water) {
+        const std::string prefix = coupled ? "phase-" : "water-";
+        groupGrid = compile(gpu, layout, path / (prefix + "groupGrid.spv"));
+        groupScreen = compile(gpu, layout, path / (prefix + "groupScreen.spv"));
+    }
     if (coupled)
         for (int i = 0; i < GasPassCount; ++i)
             gasPasses[i] = compile(gpu, layout, path / ("phase-" + std::string(gasPassNames[i]) + ".spv"));
@@ -203,6 +268,17 @@ void Fluid::record(const Params& params, int iterations, bool step, bool reset) 
     constexpr auto compute = VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT;
     constexpr auto transfer = VK_PIPELINE_STAGE_TRANSFER_BIT;
     gpu.stamp(0);
+    // Paused frames still draw ImGui, but unchanged field views can reuse the output.
+    Params key = params;
+    key.dt = 0;
+    key.mouse = key.delta = {};
+    reused = initialized && !reset && !step && std::memcmp(&lastDraw, &key, sizeof key) == 0;
+    if (reused) {
+        for (int i = 1; i <= Stages; ++i)
+            gpu.stamp(i);
+        return;
+    }
+    lastDraw = key;
     if (reset || !initialized) {
         VkImageSubresourceRange range{VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
         VkClearColorValue zero{};
@@ -227,7 +303,7 @@ void Fluid::record(const Params& params, int iterations, bool step, bool reset) 
         barrier(cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, compute);
     vkCmdPushConstants(cmd, layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof params, &params);
     if (coupled) {
-        recordPhases(iterations, step, reset);
+        recordPhases(iterations, step, reset, params.mode == 0);
         return;
     }
     if (water) {
@@ -236,6 +312,8 @@ void Fluid::record(const Params& params, int iterations, bool step, bool reset) 
     }
     // Even Jacobi counts always leave the final solution in Pressure.
     for (int i = 0; i < Stages; i++) {
+        if (i == Display && volume && params.mode == 0)
+            classify();
         if (passes[i] && (step || i >= Lighting)) {
             vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, passes[i]);
             int count = i == Solve ? 2 * (iterations / 2) : 1;
@@ -257,17 +335,39 @@ void Fluid::record(const Params& params, int iterations, bool step, bool reset) 
         gpu.stamp(i + 1);
     }
 }
+void Fluid::classify() {
+    auto cmd = gpu.cmd;
+    vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, occupancy);
+    vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, layout, 0, 1, &sets[current][0], 0, nullptr);
+    if (coupled)
+        vkCmdDispatch(cmd, GridX / 8, GridY / 8, GridZ / 8);
+    else
+        vkCmdDispatch(cmd, VolumeN / 8, VolumeN / 8, VolumeN / 8);
+    barrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
+}
+void Fluid::groupParticles(bool screen) {
+    auto cmd = gpu.cmd;
+    constexpr auto compute = VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT;
+    vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, screen ? groupScreen : groupGrid);
+    vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, layout, 0, 1, &sets[0][0], 0, nullptr);
+    vkCmdDispatch(cmd, N / 16, N / 16, 1);
+    barrier(cmd, compute, compute);
+}
 void Fluid::recordWater(int iterations, bool step, bool reset) {
     auto cmd = gpu.cmd;
     constexpr auto compute = VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT;
     for (int i = 0; i < LiquidPassCount; i++) {
         if (i == Seed ? reset : i >= ClearScreen || step) {
+            if (i == Scatter || i == Splat)
+                groupParticles(i == Splat);
             vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, passes[i]);
             int count = i == Poisson ? 2 * (iterations / 2) : 1;
             for (int k = 0; k < count; k++) {
                 vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, layout, 0, 1, &sets[0][k % 2], 0,
                                         nullptr);
-                if (i >= ClearGrid && i <= Gradient && i != Scatter)
+                if (i == Scatter)
+                    vkCmdDispatch(cmd, GridX / 4, GridY / 4, GridZ / 4);
+                else if (i >= ClearGrid && i <= Gradient)
                     vkCmdDispatch(cmd, GridX / 8, GridY / 8, GridZ / 4);
                 else
                     vkCmdDispatch(cmd, N / 16, N / 16, 1);
@@ -277,7 +377,7 @@ void Fluid::recordWater(int iterations, bool step, bool reset) {
         gpu.stamp(i + 1);
     }
 }
-void Fluid::recordPhases(int iterations, bool step, bool reset) {
+void Fluid::recordPhases(int iterations, bool step, bool reset, bool composite) {
     auto cmd = gpu.cmd;
     constexpr auto compute = VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT;
     auto dispatch = [&](VkPipeline pipeline, bool grid = true, int count = 1) {
@@ -285,7 +385,9 @@ void Fluid::recordPhases(int iterations, bool step, bool reset) {
         for (int k = 0; k < count; ++k) {
             vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, layout, 0, 1, &sets[0][k % 2], 0,
                                     nullptr);
-            if (grid)
+            if (pipeline == passes[Scatter])
+                vkCmdDispatch(cmd, GridX / 4, GridY / 4, GridZ / 4);
+            else if (grid)
                 vkCmdDispatch(cmd, GridX / 8, GridY / 8, GridZ / 4);
             else
                 vkCmdDispatch(cmd, N / 16, N / 16, 1);
@@ -298,7 +400,8 @@ void Fluid::recordPhases(int iterations, bool step, bool reset) {
     if (step) {
         dispatch(passes[ClearGrid]);
         gpu.stamp(1);
-        dispatch(passes[Scatter], false);
+        groupParticles(false);
+        dispatch(passes[Scatter]);
         gpu.stamp(2);
         dispatch(passes[Normalize]);
         gpu.stamp(3);
@@ -321,6 +424,7 @@ void Fluid::recordPhases(int iterations, bool step, bool reset) {
     }
     gpu.stamp(9);
     dispatch(passes[ClearScreen], false);
+    groupParticles(true);
     dispatch(passes[Splat], false);
     gpu.stamp(10);
     dispatch(passes[BlurX], false);
@@ -328,6 +432,8 @@ void Fluid::recordPhases(int iterations, bool step, bool reset) {
     gpu.stamp(11);
     dispatch(passes[Shade], false);
     gpu.stamp(12);
+    if (composite)
+        classify();
     dispatch(gasPasses[CompositePhases], false);
     gpu.stamp(13);
 }
@@ -336,6 +442,9 @@ Fluid::~Fluid() {
     vkDeviceWaitIdle(device);
     if (texture)
         ImGui_ImplVulkan_RemoveTexture(texture);
+    vkDestroyPipeline(device, occupancy, nullptr);
+    vkDestroyPipeline(device, groupGrid, nullptr);
+    vkDestroyPipeline(device, groupScreen, nullptr);
     for (auto pipeline : gasPasses)
         vkDestroyPipeline(device, pipeline, nullptr);
     for (auto pipeline : passes)

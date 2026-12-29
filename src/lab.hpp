@@ -55,6 +55,10 @@ inline constexpr const char* liquidNames[] = {"seed",    "clearGrid", "scatter",
 static_assert(std::size(liquidNames) == LiquidPassCount && std::size(liquidNames) == Stages);
 void check(VkResult r);
 
+struct StorageBuffer {
+    VkBuffer handle{};
+    VkDeviceMemory memory{};
+};
 struct Image {
     VkImage handle{};
     VkImageView view{};
@@ -62,6 +66,9 @@ struct Image {
 };
 
 struct Gpu {
+    // Only one experiment is recorded at a time. Neither mode needs these
+    // scratch buffers across frames, even when redrawing a paused scene.
+    StorageBuffer bins, front, thickness;
     GLFWwindow* window{};
     VkInstance instance{};
     VkDebugUtilsMessengerEXT messenger{};
@@ -99,7 +106,7 @@ struct Gpu {
     void stamp(int slot);
     void wait();
     std::vector<unsigned char> read(VkImage image, VkImageLayout layout, uint32_t w, uint32_t h, uint32_t bytes,
-                                    uint32_t depth = 1);
+                                    uint32_t depth = 1, VkBuffer source = VK_NULL_HANDLE);
     ~Gpu();
 };
 
@@ -183,6 +190,11 @@ struct Fluid {
     VkDescriptorSet texture{};
     VkPipelineLayout layout{};
     VkPipeline passes[Stages]{};
+    Params lastDraw{};
+    bool reused{};
+    VkPipeline groupGrid{}, groupScreen{}, occupancy{};
+    void classify();
+    void groupParticles(bool screen);
     VkPipeline gasPasses[GasPassCount]{};
     int current{};
     bool initialized{};
@@ -193,7 +205,7 @@ struct Fluid {
     void init(const fs::path& path);
     void record(const Params& params, int iterations, bool step, bool reset);
     void recordWater(int iterations, bool step, bool reset);
-    void recordPhases(int iterations, bool step, bool reset);
+    void recordPhases(int iterations, bool step, bool reset, bool composite);
     ~Fluid();
 };
 

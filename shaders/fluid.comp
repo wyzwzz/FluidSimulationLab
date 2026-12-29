@@ -116,13 +116,16 @@ void main(){
     vec2 v=provisional(i);
     float d=v.x-provisional(i-X).x+v.y-provisional(i-Y).y;
     imageStore(divIn,i,vec4(disk(i)?0.:d));
+    // Reuse the display texture for a binary face mask during pressure iterations.
+    vec4 mask=vec4(!solid(i-X),!solid(i+X),!solid(i-Y),!solid(i+Y));
+    imageStore(outputColor,i,disk(i)?vec4(0):mask);
 #endif
 #ifdef PASS_pressure
     // Neumann condition on fluid-solid faces. Warm start from the previous step.
-    vec4 m=vec4(!solid(i-X),!solid(i+X),!solid(i-Y),!solid(i+Y));
+    vec4 m=imageLoad(outputColor,i);
     vec4 q=vec4(pr(i-X),pr(i+X),pr(i-Y),pr(i+Y));
     float result=(dot(q,m)-imageLoad(divIn,i).x)/max(1.,dot(m,vec4(1)));
-    imageStore(nextPressure,i,vec4(disk(i)?0.:mix(pr(i),result,.92)));
+    imageStore(nextPressure,i,vec4(any(greaterThan(m,vec4(0)))?mix(pr(i),result,.92):0.));
 #endif
 #ifdef PASS_project
     vec2 v=provisional(i)-(vec2(pr(i+X),pr(i+Y))-pr(i));

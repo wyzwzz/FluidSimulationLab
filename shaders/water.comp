@@ -7,15 +7,15 @@ layout(local_size_x=16, local_size_y=16) in;
 #endif
 layout(binding=0, rgba32f) uniform image3D oldMAC;
 layout(binding=1, rgba32f) uniform image3D newMAC;
-layout(binding=2, r32i) uniform iimage3D accum;
+layout(binding=2, std430) buffer Bins { int accum[]; };
 layout(binding=3, rg32f) uniform image3D fluxes;
 layout(binding=4, r32f) uniform image3D pressure;
 layout(binding=5, r32f) uniform image3D scratch;
 layout(binding=6, rgba32f) uniform image2D positions;
 layout(binding=7, rgba32f) uniform image2D speeds;
-layout(binding=8, r32ui) uniform uimage2D front;
+layout(binding=8, std430) buffer Depth { uint front[]; };
 layout(binding=9, rgba8) uniform image2D result;
-layout(binding=10, r32ui) uniform uimage2D thickness;
+layout(binding=10, std430) buffer Thickness { uint thickness[]; };
 layout(binding=11, rg32f) uniform image2D filterTemp;
 layout(binding=12, rg32f) uniform image2D surface;
 layout(binding=13) uniform sampler3D beforeGrid;
@@ -41,9 +41,36 @@ mat3 camera(){
     return mat3(right,cross(back,right),back);
 }
 bool inside(ivec3 p){return all(greaterThanEqual(p,ivec3(0))) && all(lessThan(p,size));}
-ivec3 slab(ivec3 p,int i){return p+ivec3(0,0,size.z*i);}
-int readSum(ivec3 p,int i){return imageLoad(accum,slab(p,i)).x;}
+int bin(ivec3 p,int i){return 8*(p.x+size.x*(p.y+size.y*p.z))+i;}
+int readSum(ivec3 p,int i){return accum[bin(p,i)];}
 
+// Reuse the tail of the bin buffer for either 4^3 cell tiles or 16^2 pixel tiles.
+// List overflow falls back to the exact same operations in global memory.
+const int counters=size.x*size.y*size.z*8, lists=counters+8192;
+const int gridCapacity=1024, screenCapacity=2048;
+int gridID(ivec3 t){return t.x+(size.x/4)*(t.y+(size.y/4)*t.z);}
+int screenID(ivec2 t){return t.x+64*t.y;}
+bool enqueue(int tile,int capacity,ivec2 q){
+    int i=atomicAdd(accum[counters+tile],1);
+    if(i>=capacity)return false;
+    accum[lists+tile*capacity+i]=q.x+1024*q.y;
+    return true;
+}
+ivec2 particleAt(int tile,int capacity,int index){
+    int id=accum[lists+tile*capacity+index];
+    return ivec2(id%1024,id/1024);
+}
+#ifdef PASS_scatter
+shared int sums[216*8];
+#endif
+void contribute(ivec3 p,int channel,int value){
+#ifdef PASS_scatter
+    ivec3 d=p-ivec3(gl_WorkGroupID)*4+1;
+    atomicAdd(sums[8*(d.x+6*(d.y+6*d.z))+channel],value);
+#else
+    atomicAdd(accum[bin(p,channel)],value);
+#endif
+}
 // Integer scatter avoids a float atomic extension. Each component lives at
 // its own positive MAC face. The fourth stencil estimates cell-centred mass.
 void deposit(vec3 p,float speed,int channel,float particleMass){
@@ -56,9 +83,9 @@ void deposit(vec3 p,float speed,int channel,float particleMass){
         vec3 w=mix(1.-f,f,vec3(d));
         int weight=int(round(w.x*w.y*w.z*4096.*particleMass));
         if(channel<3){
-            imageAtomicAdd(accum,slab(cell,channel),int(round(speed*weight)));
-            imageAtomicAdd(accum,slab(cell,channel+3),weight);
-        }else imageAtomicAdd(accum,slab(cell,7),weight);
+            contribute(cell,channel,int(round(speed*weight)));
+            contribute(cell,channel+3,weight);
+        }else contribute(cell,7,weight);
     }
 }
 vec3 sampleMAC(sampler3D field,vec3 p){
@@ -74,6 +101,25 @@ float divergence(ivec3 c){
     if(c.y>0)v.y-=imageLoad(newMAC,c-Y).y;
     if(c.z>0)v.z-=imageLoad(newMAC,c-Z).z;
     return v.x+v.y+v.z;
+}
+void scatterOne(ivec2 q){
+    vec4 particle=imageLoad(positions,q);
+    vec3 p=particle.xyz;
+    float mass=particle.w;
+    if(mass<=0.)return;
+#ifdef PASS_groupGrid
+    if(enqueue(gridID(ivec3(p)/4),gridCapacity,q))return;
+#endif
+    vec3 v=imageLoad(speeds,q).xyz;
+#ifdef PHASES
+    contribute(ivec3(p),6,int(round(mass*65536.)));
+#else
+    contribute(ivec3(p),6,1);
+#endif
+    deposit(p-vec3(1,.5,.5),v.x,0,mass);
+    deposit(p-vec3(.5,1,.5),v.y,1,mass);
+    deposit(p-vec3(.5,.5,1),v.z,2,mass);
+    deposit(p-.5,0,3,mass);
 }
 #include "surface.glsl"
 #ifdef PHASES
@@ -118,22 +164,25 @@ void main(){
     imageStore(positions,q,vec4(p,1));
     imageStore(speeds,q,vec4(0));
 #elif defined(PASS_clearGrid)
-    for(int i=0;i<8;i++) imageStore(accum,slab(c,i),ivec4(0));
+    int cell=bin(c,0)/8;
+    if(cell<8192)accum[counters+cell]=0;
+    for(int i=0;i<8;i++) accum[cell+i*(counters/8)]=0;
+#elif defined(PASS_groupGrid)
+    scatterOne(q);
 #elif defined(PASS_scatter)
-    vec4 particle=imageLoad(positions,q);
-    vec3 p=particle.xyz;
-    float mass=particle.w;
-    if(mass<=0.)return;
-    vec3 v=imageLoad(speeds,q).xyz;
-#ifdef PHASES
-    imageAtomicAdd(accum,slab(ivec3(p),6),int(round(mass*65536.)));
-#else
-    imageAtomicAdd(accum,slab(ivec3(p),6),1);
-#endif
-    deposit(p-vec3(1,.5,.5),v.x,0,mass);
-    deposit(p-vec3(.5,1,.5),v.y,1,mass);
-    deposit(p-vec3(.5,.5,1),v.z,2,mass);
-    deposit(p-.5,0,3,mass);
+    ivec3 tile=ivec3(gl_WorkGroupID);
+    int id=gridID(tile),count=min(gridCapacity,accum[counters+id]);
+    if(count==0)return;
+    int lane=int(gl_LocalInvocationIndex);
+    for(int j=lane;j<216*8;j+=256)sums[j]=0;
+    barrier();
+    for(int j=lane;j<count;j+=256)scatterOne(particleAt(id,gridCapacity,j));
+    barrier();
+    for(int j=lane;j<216*8;j+=256){
+        int i=j/8;
+        ivec3 cell=tile*4+ivec3(i%6,i/6%6,i/36)-1;
+        if(sums[j]!=0 && inside(cell))atomicAdd(accum[bin(cell,j%8)],sums[j]);
+    }
 #elif defined(PASS_normalize)
     vec3 v=vec3(readSum(c,0),readSum(c,1),readSum(c,2))/
            max(vec3(1),vec3(readSum(c,3),readSum(c,4),readSum(c,5)));

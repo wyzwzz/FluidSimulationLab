@@ -4,7 +4,7 @@
 
 ## 在 Windows 上运行
 
-需要 Visual Studio 的 x64 C++ 桌面工具和 CMake 工具、CMake 3.24 以上、Ninja、Vulkan SDK 1.3（含 glslc）、支持 Vulkan 1.3 的显卡和微软雅黑字体。多相模式需要每个计算阶段至少支持 22 个存储图像描述符。用 PowerShell 在项目根目录执行以下命令。
+需要 Visual Studio 的 x64 C++ 桌面工具和 CMake 工具、CMake 3.24 以上、Ninja、Vulkan SDK 1.3（含 glslc）、支持 Vulkan 1.3 的显卡和微软雅黑字体。多相模式需要每个计算阶段至少支持 19 个存储图像、3 个存储缓冲区和 5 个组合图像采样器。用 PowerShell 在项目根目录执行以下命令。
 
 ```powershell
 .\build.ps1
@@ -88,6 +88,12 @@
 
 先关闭持续喷射并按 R，画一条曲线，再右键横扫它。恢复喷射后，让圆盘挡住中间喷流，暂停并在视图 4 和 5 间切换。橙色表示正值，蓝色表示负值，两张图采用不同显示增益，定量对比用验收输出的 RMS。速度图的色相表示方向，亮度表示速度大小。涡量图显示本步施加外力前的旋度。
 
+## 性能优化与对比
+
+M9 保留现有粒子数、模拟网格、压力迭代和显示分辨率。水体与多相模式按空间分块，在工作组内累积粒子贡献。三维烟雾、火焰与多相模式跳过不影响画面的空体积。二维压力求解复用本步的障碍物边界。暂停后仍可旋转、缩放和切换视图，画面不变时复用上一帧结果。
+
+[性能与画面对照](docs/M9.md) 列出了五种模式的实机基线、显存开销与复测方法。[对比脚本](tools/compare_performance.py) 可从两轮验收文件计算整帧、GPU 分阶段时间和固定帧画面误差。
+
 ## 代码导航
 
 - [Vulkan 与窗口](src/gpu.cpp) 管理动态渲染、交换链、同步、时间戳和按需读回。
@@ -106,12 +112,12 @@
 ## 复现实机验收
 
 ```powershell
-.\build\FluidLab.exe --coupled --validate --accept artifacts/m8-validation
-.\build\FluidLab.exe --coupled --accept artifacts/m8-release
-.\build\FluidLab.exe --water --validate --accept artifacts/m8-water
-.\build\FluidLab.exe --fire --validate --accept artifacts/m8-fire
-.\build\FluidLab.exe --3d --validate --accept artifacts/m8-3d
-.\build\FluidLab.exe --2d --validate --accept artifacts/m8-2d
+.\build\FluidLab.exe --coupled --validate --accept artifacts/m9-validation-coupled
+.\build\FluidLab.exe --coupled --accept artifacts/m9-release-coupled
+.\build\FluidLab.exe --water --validate --accept artifacts/m9-validation-water
+.\build\FluidLab.exe --fire --validate --accept artifacts/m9-validation-fire
+.\build\FluidLab.exe --3d --validate --accept artifacts/m9-validation-3d
+.\build\FluidLab.exe --2d --validate --accept artifacts/m9-validation-2d
 ```
 
 每条命令在隐藏的 GLFW 窗口中提交 1,800 帧，输出 PPM 截图和逐帧 timings.csv。验证需要 SDK 中的 Khronos 验证层。检查失败会返回非零退出码。性能另按采样结果评估。多相耦合前 1,570 帧、水体前 1,000 帧、火焰前 1,100 帧、三维烟雾前 700 帧包含固定步长和模式切换测试，后续使用实际帧间隔。详见 [M8 实机验收](docs/M8.md)、[M6–M7 实机验收](docs/M6-M7.md)、[M5 实机验收](docs/M5.md)、 [M3–M4 实机验收](docs/M3-M4.md) 和 [M0–M2 实机验收](docs/M0-M2.md)。

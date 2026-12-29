@@ -168,7 +168,7 @@ void Acceptance::inspectWater(int frame, Fluid& f) {
     auto pos = floats(read(Positions)), vel = floats(read(Speeds));
     if (frame == 404) {
         auto filtered = floats(read(Surface, 8));
-        auto raw = read(Thickness, 4);
+        auto raw = f.gpu.read(VK_NULL_HANDLE, VK_IMAGE_LAYOUT_UNDEFINED, N, N, 4, 1, f.gpu.thickness.handle);
         int covered = 0, invalidPixels = 0;
         double meanThickness = 0;
         for (size_t i = 0; i < raw.size() / 4; i++) {

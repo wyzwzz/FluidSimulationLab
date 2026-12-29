@@ -1,6 +1,10 @@
 // Orthographic sphere approximation in the local tangent plane of a
 // perspective projection. Reversed eye depth occupies the upper 24 bits.
 const float radius=.52;
+int pixel(ivec2 p){return p.y*int(screen)+p.x;}
+#ifdef PASS_splat
+shared uint zTile[1024],tTile[1024];
+#endif
 void splat(ivec2 q){
     vec4 particle=imageLoad(positions,q);
     if(particle.w<=0.)return;
@@ -14,6 +18,15 @@ void splat(ivec2 q){
 #endif
     ivec2 lo=max(ivec2(0),ivec2(ceil(center-r)));
     ivec2 hi=min(ivec2(screen-1.),ivec2(floor(center+r)));
+    if(any(greaterThan(lo,hi)))return;
+#ifdef PASS_groupScreen
+    ivec2 tile=clamp(ivec2(center)/16,ivec2(0),ivec2(63));
+    ivec2 origin=tile*16-8;
+    // A large projected sphere at close zoom can extend beyond the halo.
+    // Rasterize it directly in this pass, just like excess list entries.
+    if(all(greaterThanEqual(lo,origin)) && all(lessThan(hi,origin+32))
+       && enqueue(screenID(tile),screenCapacity,q))return;
+#endif
     uint foam=uint(imageLoad(speeds,q).w*255.);
     for(int y=lo.y;y<=hi.y;y++){
         float row=r*r-(y-center.y)*(y-center.y);
@@ -22,9 +35,16 @@ void splat(ivec2 q){
             if(t<=0.)continue;
             float dz=sqrt(t)/scale;
             uint depth=uint((512.-z+dz)*32768.);
-            imageAtomicMax(front,ivec2(x,y),(depth<<8)|foam);
-            // Sum chord lengths weighted by particle volume / sphere volume.
-            imageAtomicAdd(thickness,ivec2(x,y),uint(round(2048.*dz*.125/(4.18879*radius*radius*radius))));
+            uint amount=uint(round(2048.*dz*.125/(4.18879*radius*radius*radius)));
+#ifdef PASS_splat
+            ivec2 pos=ivec2(x,y)-ivec2(gl_WorkGroupID.xy)*16+8;
+            int index=pos.x+pos.y*32;
+            atomicMax(zTile[index],(depth<<8)|foam);
+            atomicAdd(tTile[index],amount);
+#else
+            atomicMax(front[pixel(ivec2(x,y))],(depth<<8)|foam);
+            atomicAdd(thickness[pixel(ivec2(x,y))],amount);
+#endif
         }
     }
 }
@@ -33,7 +53,7 @@ vec2 readDepth(ivec2 p){
 #ifdef PASS_blurY
     return imageLoad(filterTemp,p).xy;
 #else
-    uint bits=imageLoad(front,p).x;
+    uint bits=front[pixel(p)];
     return bits==0u?vec2(0):vec2(512.-float(bits>>8)/32768.,float(bits&255u)/255.);
 #endif
 }
@@ -96,7 +116,7 @@ vec3 shade(ivec2 q){
     vec3 background=d.y<-.001?floorColor((eye-d*eye.y/d.y).xz):vec3(.0064,.0124,.0224);
     vec3 hit=eye+d*z;
     if(z==0.)return u.mode==0?background:vec3(.009,.015,.026);
-    float t=float(imageLoad(thickness,q).x)/1024.;
+    float t=float(thickness[pixel(q)])/1024.;
     vec3 dx=axes[0]*z/(screen*focus)+d*slope(q,X.xy,z);
     vec3 dy=-axes[1]*z/(screen*focus)+d*slope(q,Y.xy,z);
     vec3 n=normalize(cross(dy,dx));
@@ -129,10 +149,27 @@ vec3 shade(ivec2 q){
 }
 void render(ivec2 q){
 #ifdef PASS_clearScreen
-    imageStore(front,q,uvec4(0));
-    imageStore(thickness,q,uvec4(0));
-#elif defined(PASS_splat)
+    front[pixel(q)]=0u;
+    thickness[pixel(q)]=0u;
+    if(pixel(q)<4096)accum[counters+pixel(q)]=0;
+#elif defined(PASS_groupScreen)
     splat(q);
+#elif defined(PASS_splat)
+    ivec2 tile=ivec2(gl_WorkGroupID.xy);
+    int id=screenID(tile),count=min(screenCapacity,accum[counters+id]);
+    if(count==0)return;
+    int lane=int(gl_LocalInvocationIndex);
+    for(int j=lane;j<1024;j+=256){zTile[j]=0u;tTile[j]=0u;}
+    barrier();
+    for(int j=lane;j<count;j+=256)splat(particleAt(id,screenCapacity,j));
+    barrier();
+    for(int j=lane;j<1024;j+=256){
+        ivec2 pos=tile*16+ivec2(j%32,j/32)-8;
+        if(zTile[j]!=0u && all(greaterThanEqual(pos,ivec2(0))) && all(lessThan(pos,ivec2(screen)))){
+            atomicMax(front[pixel(pos)],zTile[j]);
+            atomicAdd(thickness[pixel(pos)],tTile[j]);
+        }
+    }
 #elif defined(PASS_blurX)
     imageStore(filterTemp,q,vec4(filterDepth(q,X.xy),0,0));
 #elif defined(PASS_blurY)

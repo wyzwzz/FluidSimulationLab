@@ -80,6 +80,7 @@ void Acceptance::inspectPhases(int frame, Fluid& f) {
         frozenView = raw(Positions);
     }
     if (frame == 412) {
+        verify(f.reused, "paused frame reuses output");
         verify(frozenDensity == raw(Atmosphere) && frozenView == raw(Positions), "pause both phases");
         verify(visited == 63, "six coupled views");
     }

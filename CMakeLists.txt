@@ -47,7 +47,7 @@ foreach(pass IN LISTS passes ITEMS lighting)
         COMMAND ${CMAKE_COMMAND} -E make_directory "${CMAKE_BINARY_DIR}/shaders"
         COMMAND Vulkan::glslc --target-env=vulkan1.3 -O -DPASS_${pass}
                 "${CMAKE_CURRENT_SOURCE_DIR}/shaders/volume.comp" -o "${out}"
-        DEPENDS shaders/volume.comp shaders/render.glsl VERBATIM)
+        DEPENDS shaders/volume.comp shaders/render.glsl shaders/skip.glsl VERBATIM)
     list(APPEND outputs "${out}")
 endforeach()
 foreach(pass IN LISTS passes ITEMS react lighting bloom composite)
@@ -56,11 +56,11 @@ foreach(pass IN LISTS passes ITEMS react lighting bloom composite)
         COMMAND ${CMAKE_COMMAND} -E make_directory "${CMAKE_BINARY_DIR}/shaders"
         COMMAND Vulkan::glslc --target-env=vulkan1.3 -O -DFIRE -DPASS_${pass}
                 "${CMAKE_CURRENT_SOURCE_DIR}/shaders/volume.comp" -o "${out}"
-        DEPENDS shaders/volume.comp shaders/render.glsl shaders/combustion.glsl shaders/fire_render.glsl
+        DEPENDS shaders/volume.comp shaders/render.glsl shaders/skip.glsl shaders/combustion.glsl shaders/fire_render.glsl
         VERBATIM)
     list(APPEND outputs "${out}")
 endforeach()
-set(liquid_passes seed clearGrid scatter normalize flux poisson gradient gather clearScreen splat blurX blurY shade)
+set(liquid_passes groupGrid groupScreen seed clearGrid scatter normalize flux poisson gradient gather clearScreen splat blurX blurY shade)
 foreach(pass IN LISTS liquid_passes)
     set(out "${CMAKE_BINARY_DIR}/shaders/water-${pass}.spv")
     add_custom_command(OUTPUT "${out}"
@@ -76,7 +76,16 @@ foreach(pass IN LISTS liquid_passes ITEMS interact gasDiv gasSolve gasProject co
         COMMAND ${CMAKE_COMMAND} -E make_directory "${CMAKE_BINARY_DIR}/shaders"
         COMMAND Vulkan::glslc --target-env=vulkan1.3 -O -DPHASES -DPASS_${pass}
                 "${CMAKE_CURRENT_SOURCE_DIR}/shaders/water.comp" -o "${out}"
-        DEPENDS shaders/water.comp shaders/surface.glsl shaders/phases.glsl shaders/phase_render.glsl VERBATIM)
+        DEPENDS shaders/water.comp shaders/surface.glsl shaders/phases.glsl shaders/phase_render.glsl shaders/skip.glsl VERBATIM)
+    list(APPEND outputs "${out}")
+endforeach()
+foreach(kind IN ITEMS FIRE SMOKE PHASES)
+    set(out "${CMAKE_BINARY_DIR}/shaders/occupancy-${kind}.spv")
+    add_custom_command(OUTPUT "${out}"
+        COMMAND ${CMAKE_COMMAND} -E make_directory "${CMAKE_BINARY_DIR}/shaders"
+        COMMAND Vulkan::glslc --target-env=vulkan1.3 -O -D${kind}
+                "${CMAKE_CURRENT_SOURCE_DIR}/shaders/occupancy.comp" -o "${out}"
+        DEPENDS shaders/occupancy.comp VERBATIM)
     list(APPEND outputs "${out}")
 endforeach()
 add_custom_target(shaders DEPENDS ${outputs})

@@ -145,6 +145,7 @@ std::vector<uint8_t> Device::read(Slot slot, size_t bytes, VkDeviceSize offset) 
     sync();
     VkBufferCopy copy{offset, 0, bytes};
     vkCmdCopyBuffer(cmd, src.handle, dst.handle, 1, &copy);
+    makeReadbackVisible(cmd);
     flush();
     std::vector<uint8_t> data(bytes);
     std::memcpy(data.data(), dst.mapped, bytes);
@@ -533,7 +534,7 @@ void Device::prepare(const Layout& cfg, const World& world) {
         output[i] =
             ImGui_ImplVulkan_AddTexture(clamp, images[i ? outB : outA].image.view, VK_IMAGE_LAYOUT_GENERAL);
     std::cout << "Studio RT " << rt << " | " << W << "x" << H << " | triangles " << tris
-              << " | device allocations " << (allocated / 1048576.) << " MiB\n";
+              << " | device allocations " << (allocated / 1048576.) << " MiB" << std::endl;
 }
 void Device::release() {
     vkDeviceWaitIdle(dev);

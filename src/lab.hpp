@@ -54,6 +54,7 @@ inline constexpr const char* liquidNames[] = {"seed",    "clearGrid", "scatter",
                                               "blurX",   "blurY",     "shade"};
 static_assert(std::size(liquidNames) == LiquidPassCount && std::size(liquidNames) == Stages);
 void check(VkResult r);
+void makeReadbackVisible(VkCommandBuffer cmd);
 
 struct StorageBuffer {
     VkBuffer handle{};

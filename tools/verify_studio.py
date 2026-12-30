@@ -102,6 +102,8 @@ def acceptance(folder):
         else:
             yield Case(scene, scene, 121)
     yield Case("controls", "tank", 191, "controls")
+    # Exercise sustained presentation and feedback without capture stalls.
+    yield Case("dam-live", "dam", 3600, "realtime", ("--validate",))
     yield Case("uncoupled", "quench", 221, "control")
     yield Case("adaptive", "dam", 171, "adapt")
     yield Case("flip", "dam", 121, options=("--flip",))
@@ -251,7 +253,7 @@ def run_case(exe, root, case):
                "--suite", case.suite, "--accept", str(folder), *case.options]
     if case.suite not in {"benchmark", "realtime"}:
         command.append("--validate")
-    if case.name != "controls":
+    if case.name not in {"controls", "dam-live"}:
         command.append("--no-ui")
     (folder / "command.json").write_text(json.dumps(command, indent=2), encoding="utf-8")
     log = folder / "run.log"
@@ -260,7 +262,10 @@ def run_case(exe, root, case):
     text = log.read_text(encoding="utf-8", errors="replace")
     if status.returncode or "errors 0 warnings 0 status 0" not in text or " FAIL" in text:
         reasons = [line for line in text.splitlines() if line.endswith(" FAIL")]
-        raise RuntimeError(f"exit {status.returncode}, {', '.join(reasons) or 'see run.log'}")
+        code = status.returncode
+        if code > 0x7fffffff or code < 0:
+            code = f"0x{code & 0xffffffff:08X}"
+        raise RuntimeError(f"exit {code}, {', '.join(reasons) or 'see run.log'}")
     result = metrics(folder, case)
     result["captures"] = check_images(folder, case, result)
     result["checks"] = text.count(" PASS")
@@ -337,7 +342,7 @@ def run(args):
             if case.suite in {"benchmark", "realtime"}:
                 print(f'{result["fps"]} FPS, P95 {result["wall_p95_ms"]} ms, heap {result["heap_usage_MiB"]} MiB',
                       flush=True)
-                if args.strict and not (result["meets_p95"] and result["meets_memory"]):
+                if args.strict and "--validate" not in case.options and not (result["meets_p95"] and result["meets_memory"]):
                     failures[case.name] = "P95 or memory target not met"
             else:
                 print(f'{result["checks"]} checks, {result["captures"]} captures', flush=True)

@@ -47,9 +47,12 @@
 
 ```powershell
 python tools/verify_studio.py --only tank camp quench uncoupled
+python tools/verify_studio.py --only dam-live
 python tools/verify_studio.py --group acceptance
 python tools/verify_studio.py --group performance
 ```
+
+`dam-live` 在隐藏窗口中保留 Studio 界面，启用 Vulkan 验证，按真实帧间隔连续运行「溃坝回卷」3,600 帧。若中途退出，请保留本次输出目录下的 `summary.json`、`dam-live/run.log` 和 `dam-live/timings.csv`，用于核对退出码、设备信息和最后记录的帧。
 
 ## 经典模式（M0～M9）
 

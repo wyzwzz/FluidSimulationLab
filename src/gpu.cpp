@@ -336,6 +336,16 @@ static void transition(VkCommandBuffer cmd, VkImage image, VkImageLayout from, V
                          nullptr, 0, nullptr, 1, &b);
 }
 
+// Waiting for completion protects buffer reuse. The transfer also needs
+// a dependency to the host domain, even for HOST_COHERENT allocations.
+void makeReadbackVisible(VkCommandBuffer cmd) {
+    VkMemoryBarrier barrier{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+    barrier.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+    barrier.dstAccessMask = VK_ACCESS_HOST_READ_BIT;
+    vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT, 0, 1, &barrier,
+                         0, nullptr, 0, nullptr);
+}
+
 // Readback is allocated only for requested captures and numerical tests.
 struct Readback {
     Gpu& gpu;
@@ -365,6 +375,7 @@ struct Readback {
                                  0, 1, &barrier, 0, nullptr, 0, nullptr);
             VkBufferCopy copyRegion{0, 0, bytes};
             vkCmdCopyBuffer(gpu.cmd, source, buffer, 1, &copyRegion);
+            makeReadbackVisible(gpu.cmd);
             return;
         }
         transition(gpu.cmd, image, layout, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
@@ -372,6 +383,7 @@ struct Readback {
         region.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
         region.imageExtent = {w, h, depth};
         vkCmdCopyImageToBuffer(gpu.cmd, image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, buffer, 1, &region);
+        makeReadbackVisible(gpu.cmd);
         transition(gpu.cmd, image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, layout);
     }
     std::vector<unsigned char> fetch() {

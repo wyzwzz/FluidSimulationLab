@@ -68,6 +68,7 @@ void Scheduler::submit(Work& w) {
     device.sync();
     const VkBufferCopy copy{0, 0, sizeof(counters)};
     vkCmdCopyBuffer(device.cmd, device.buffers[state].handle, w.download.handle, 1, &copy);
+    makeReadbackVisible(device.cmd);
     if (!timeline)
         return;
     check(vkEndCommandBuffer(w.cmd));

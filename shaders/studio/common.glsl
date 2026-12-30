@@ -31,13 +31,21 @@ layout(push_constant) uniform Kernel {
     ivec4 work;
     vec4 dt;
 } pc;
-#define IMG2(i, n, f, x, y) layout(binding = i, f) uniform image2D n;
-#define IMG3(i, n, f, x, y, z) layout(binding = i, f) uniform image3D n;
+// Compute builds the mesh. Raster stages only consume it and do not
+// require vertexPipelineStoresAndAtomics or fragmentStoresAndAtomics.
+#if defined(GL_VERTEX_SHADER) || defined(GL_FRAGMENT_SHADER)
+#define STORAGE_ACCESS readonly
+#else
+#define STORAGE_ACCESS
+#endif
+#define IMG2(i, n, f, x, y) layout(binding = i, f) STORAGE_ACCESS uniform image2D n;
+#define IMG3(i, n, f, x, y, z) layout(binding = i, f) STORAGE_ACCESS uniform image3D n;
 #define BUF(i, n, t, bytes)                                                                                    \
-    layout(binding = i, std430) buffer Block_##n { t n[]; };
+    layout(binding = i, std430) STORAGE_ACCESS buffer Block_##n { t n[]; };
 #define SAMP2(i, n, src) layout(binding = i) uniform sampler2D n;
 #define SAMP3(i, n, src) layout(binding = i) uniform sampler3D n;
 #include "slots.inc"
+#undef STORAGE_ACCESS
 #undef IMG2
 #undef IMG3
 #undef BUF

@@ -13,6 +13,8 @@
 .\build\FluidLab.exe
 ```
 
+排查闪退时，编译后双击根目录的 `run.cmd`。启动器在 `artifacts/run-*/run.log` 记录设备、下拉菜单选择、场景加载、首帧呈现和退出码。异常退出时窗口会停留，方便查看最后几行。也可以在 PowerShell 中运行 `.\run.cmd --validate` 开启 Vulkan 验证，或用 `.\run.cmd --sync --software` 对照单队列和软件 BVH。
+
 第一次配置会从 GitHub 获取 GLFW 3.4、Dear ImGui 1.91.9b、GLM 1.0.1、cgltf 1.15 和固定版本的 stb。离线时可把 [CMakeLists.txt](CMakeLists.txt) 指定的源码包依次保存为 `build/glfw.zip`、`build/imgui.zip`、`build/glm.zip`、`build/cgltf.zip` 和 `build/stb.zip`。CMake 会核对 SHA-256。运行时保留 exe 同级的 `shaders/` 目录。默认优先使用 Immediate 呈现模式，启动参数 `--vsync` 可改为 FIFO。
 
 ## Studio 实验室（M10～M20）
@@ -48,11 +50,14 @@
 ```powershell
 python tools/verify_studio.py --only tank camp quench uncoupled
 python tools/verify_studio.py --only dam-live
+python tools/verify_studio.py --only switch
 python tools/verify_studio.py --group acceptance
 python tools/verify_studio.py --group performance
 ```
 
 `dam-live` 在隐藏窗口中保留 Studio 界面，启用 Vulkan 验证，按真实帧间隔连续运行「溃坝回卷」3,600 帧。若中途退出，请保留本次输出目录下的 `summary.json`、`dam-live/run.log` 和 `dam-live/timings.csv`，用于核对退出码、设备信息和最后记录的帧。
+
+`switch` 在隐藏窗口中操作实际的场景下拉菜单，遍历 21 个场景两轮，检查 42 次切换、每帧 GPU 计时记录和旧场景数据是否已清空。
 
 ## 经典模式（M0～M9）
 

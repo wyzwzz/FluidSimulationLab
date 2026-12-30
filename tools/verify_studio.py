@@ -102,6 +102,7 @@ def acceptance(folder):
         else:
             yield Case(scene, scene, 121)
     yield Case("controls", "tank", 191, "controls")
+    yield Case("switch", "dam", 504, "switch")
     # Exercise sustained presentation and feedback without capture stalls.
     yield Case("dam-live", "dam", 3600, "realtime", ("--validate",))
     yield Case("uncoupled", "quench", 221, "control")
@@ -160,9 +161,9 @@ def fire_fraction(pixels, w, h):
 
 def check_images(folder, case, result):
     captures = sorted(folder.glob("frame-*.ppm"))
-    if case.suite in {"benchmark", "realtime"}:
+    if case.suite in {"benchmark", "realtime", "switch"}:
         if captures:
-            raise RuntimeError("Capture during a benchmark")
+            raise RuntimeError("Unexpected capture during continuous rendering")
         return 0
     if not captures:
         raise RuntimeError("No screenshots")
@@ -211,6 +212,15 @@ def metrics(folder, case):
         raise RuntimeError("Non-finite values or capacity overflow")
     samples = [r for r in data if int(r["valid"])]
     result = dict(samples=len(samples))
+    if case.suite == "switch":
+        scenes = [row["scene"] for row in data]
+        changes = sum(a != b for a, b in zip(scenes, scenes[1:]))
+        if changes != 42 or len(set(scenes)) != 21 or scenes[-1] != case.scene:
+            raise RuntimeError(f"Incomplete scene menu traversal ({changes} changes)")
+        # Every switch restarts timing warmup. Check the raw frames directly.
+        if any(not (0 < float(row["gpu_ms"]) < math.inf) for row in data):
+            raise RuntimeError("Invalid GPU timing across scene change")
+        result.update(frames=len(data), scene_changes=changes, scenes=len(set(scenes)))
     for name in ("wall", "gpu"):
         values = sorted(float(row[name + "_ms"]) for row in samples)
         if any(not math.isfinite(x) or x <= 0 for x in values):
@@ -253,7 +263,7 @@ def run_case(exe, root, case):
                "--suite", case.suite, "--accept", str(folder), *case.options]
     if case.suite not in {"benchmark", "realtime"}:
         command.append("--validate")
-    if case.name not in {"controls", "dam-live"}:
+    if case.name not in {"controls", "switch", "dam-live"}:
         command.append("--no-ui")
     (folder / "command.json").write_text(json.dumps(command, indent=2), encoding="utf-8")
     log = folder / "run.log"

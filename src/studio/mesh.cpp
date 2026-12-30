@@ -80,6 +80,10 @@ void Device::makeRaster() {
     view.viewType = VK_IMAGE_VIEW_TYPE_2D;
     view.subresourceRange = {VK_IMAGE_ASPECT_DEPTH_BIT, 0, 1, 0, 1};
     check(vkCreateImageView(dev, &view, nullptr, &meshDepth.view));
+    // Only the attachment size changes between scenes. Viewport and scissor
+    // are dynamic, and the color and depth formats are fixed.
+    if (meshPipeline)
+        return;
     VkPipelineShaderStageCreateInfo stages[2]{};
     for (int i = 0; i < 2; i++) {
         std::ifstream stream(shaders / (i ? "mesh.frag.spv" : "mesh.vert.spv"),

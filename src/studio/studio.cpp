@@ -9,6 +9,8 @@ namespace studio {
 App::App(Gpu& g, const fs::path& path, const Options& opt)
     : gpu(g), device(g, path, opt.forceSoftware), queue(device, opt.sync), opts(opt) {
     automated = !opts.folder.empty();
+    if (opts.suite == "switch" && (!automated || opts.recording || opts.noUi))
+        throw std::runtime_error("Use --suite switch with --accept DIR and the UI enabled");
     cfg.W = opts.width;
     cfg.H = opts.height;
     ctl.show = !opts.noUi;
@@ -66,7 +68,7 @@ App::App(Gpu& g, const fs::path& path, const Options& opt)
     if (opts.suite != "all" && opts.suite != "liquid" && opts.suite != "oxygen" && opts.suite != "phase" &&
         opts.suite != "lighting" && opts.suite != "adapt" && opts.suite != "benchmark" &&
         opts.suite != "realtime" && opts.suite != "regrid" && opts.suite != "collider" &&
-        opts.suite != "control" && opts.suite != "optics" && opts.suite != "controls")
+        opts.suite != "control" && opts.suite != "optics" && opts.suite != "controls" && opts.suite != "switch")
         throw std::runtime_error("Unknown acceptance suite: " + opts.suite);
     if (opts.quality != "live" && opts.quality != "cinema")
         throw std::runtime_error("Use --quality live or cinema");
@@ -125,7 +127,15 @@ void App::quality(bool high) {
     ctl.reduced = false;
 }
 void App::reload() {
-    gpu.wait();
+    std::cout << "Loading scene " << catalog[ctl.scenario].key << " frame " << frame << std::endl;
+    // begin() waited for presentation, which can lag simulation by one frame.
+    // Collect the last simulation before replacing its resources and counters.
+    if (frame) {
+        Work& prior = queue.frames[(frame - 1) & 1];
+        benchmark(prior);
+        prior.serial = 0;
+        queue.counters.fill(0);
+    }
     cfg.water = catalog[ctl.scenario].water != 0;
     cfg.gas = catalog[ctl.scenario].gas != 0;
     world.load(opts, ctl.stage, ctl.scenario);
@@ -327,12 +337,20 @@ void App::draw() {
         ImGui::TextColored(ImVec4(1, .54f, .17f, 1), "显存不足，已切换至轻量配置");
     ImGui::TextColored(accent, "实验场景");
     ImGui::SetNextItemWidth(-1);
+    const bool switching = automated && opts.suite == "switch";
     if (ImGui::BeginCombo("##scene", catalog[ctl.scenario].title)) {
-        for (int i = 0; i < Count; i++)
-            if (ImGui::Selectable(catalog[i].title, i == ctl.scenario))
-                select(i);
+        for (int i = 0; i < Count; i++) {
+            if (ImGui::Selectable(catalog[i].title, i == ctl.scenario)) {
+                std::cout << "Scene menu " << catalog[ctl.scenario].key << " -> " << catalog[i].key
+                          << " frame " << frame << std::endl;
+                requestedScene = i;
+            }
+            if (switching)
+                testSceneMenu(i);
+        }
         ImGui::EndCombo();
-    }
+    } else if (switching)
+        testSceneMenu(-1);
     if (ImGui::Button(ctl.paused ? "继续" : "暂停", {85, 30}))
         ctl.paused = !ctl.paused;
     ImGui::SameLine();
@@ -430,9 +448,27 @@ void App::verify(bool value, std::string_view message) {
     if (!value)
         failures++;
 }
+// Drive the actual combo using its item rectangles, including clipped rows.
+void App::testSceneMenu(int row) {
+    const int phase = frame % 12;
+    const int target = ((frame / 12 + 1) * 8) % Count;
+    if (phase == 10 && ctl.scenario != target)
+        throw std::runtime_error("Scene dropdown missed " + std::string(catalog[target].key));
+    if (row >= 0 && row != target)
+        return;
+    if (row == target && phase == 4)
+        ImGui::SetScrollHereY();
+    const int down = row < 0 ? 1 : 6;
+    if (phase == down || phase == down + 1) {
+        auto p = ImGui::GetItemRectMin(), q = ImGui::GetItemRectMax();
+        auto& io = ImGui::GetIO();
+        io.AddMousePosEvent((p.x + q.x) * .5f, (p.y + q.y) * .5f);
+        io.AddMouseButtonEvent(0, phase == down);
+    }
+}
 void App::test() {
     capture = opts.recording ? (frame % 2 == 0) : (frame == 0 || frame == 12 || frame == 45 || frame == 119);
-    if (opts.suite == "benchmark" || opts.suite == "realtime")
+    if (opts.suite == "benchmark" || opts.suite == "realtime" || opts.suite == "switch")
         capture = false;
     if (opts.suite == "adapt") {
         ctl.adaptive = true;
@@ -585,24 +621,31 @@ int App::loop() {
         glfwPollEvents();
         if (glfwGetKey(gpu.window, GLFW_KEY_ESCAPE) == GLFW_PRESS)
             break;
-        if (automated)
-            test();
-        if (ctl.rebuild)
-            reload();
         if (!gpu.begin())
             continue;
         completed(glfwGetTime());
         Work& w = queue.frames[frame & 1];
         if (w.serial)
             benchmark(w);
+        // The dropdown is drawn after submission. Apply its selection only
+        // at the next frame boundary, before recording any simulation work.
+        if (requestedScene >= 0) {
+            select(requestedScene);
+            requestedScene = -1;
+        }
+        if (automated)
+            test();
         ImGui::NewFrame();
-        if (!automated || opts.suite == "controls")
+        if (!automated || opts.suite == "controls" || opts.suite == "switch")
             input();
         else if (camera.orbit)
             camera.yaw += .105f / 60;
         if (ctl.rebuild)
             reload();
         constants();
+        if (opts.suite == "switch" && frame && ctl.reset)
+            verify(std::all_of(queue.counters.begin(), queue.counters.end(), [](uint v) { return v == 0; }),
+                   "new scene starts without previous GPU feedback");
         if (capture || ctl.reset)
             skipUntil = std::max(skipUntil, frame + 3);
         w.instrumented = frame < skipUntil;
@@ -631,6 +674,8 @@ int App::loop() {
             output = opts.folder / ((opts.recording ? "take-" : "frame-") +
                                     std::to_string(opts.recording ? frame / 2 : frame) + ".ppm");
         gpu.finish(output, queue.timeline, visible.serial);
+        if (!tick)
+            std::cout << "Presented scene " << catalog[ctl.scenario].key << " frame " << frame << std::endl;
         if (capture) {
             queue.feedback(w);
             inspect();
@@ -647,7 +692,8 @@ int App::loop() {
     gpu.wait();
     completed(glfwGetTime());
     for (int i = std::max(0, frame - 2); i < frame; i++)
-        benchmark(queue.frames[i & 1]);
+        if (queue.frames[i & 1].serial)
+            benchmark(queue.frames[i & 1]);
     if (ctl.classic)
         return -1;
     if (automated && frame != count)

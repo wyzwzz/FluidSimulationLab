@@ -58,7 +58,7 @@ int main(int argc, char** argv) try {
                    "  --gltf FILE  --hdri FILE  --software  --sync  --dynamic  --adaptive-particles\n"
                    "  --validate  --vsync  --no-ui  --frames N  --accept DIR | --record DIR  --stationary\n"
                    "  --suite "
-                   "all|liquid|adapt|optics|oxygen|phase|control|lighting|controls|collider|benchmark|realtime|"
+                   "all|liquid|adapt|optics|oxygen|phase|control|lighting|controls|switch|collider|benchmark|realtime|"
                    "regrid\n"
                    "Classic modes: --2d --3d --fire --water --coupled\nScenes:";
             for (auto& p : studio::catalog)

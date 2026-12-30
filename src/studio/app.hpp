@@ -53,6 +53,7 @@ struct App {
     Layout cfg;
     Camera camera;
     int frame{}, tick{}, simFrame{}, failures{}, skipUntil{};
+    int requestedScene = -1;
     int lastAdjustment{}, lastGridChange{};
     double lastTracer{};
     uint64_t maxUsage{}, budgetBytes{}, usageBytes{};
@@ -103,6 +104,7 @@ struct App {
     quat previousBody{1, 0, 0, 0};
     float rotationTravel{};
     void dispatch();
+    void testSceneMenu(int row);
     void test();
     void inspect();
     void inspectLiquid();

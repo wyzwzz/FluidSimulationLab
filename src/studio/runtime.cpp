@@ -469,10 +469,21 @@ void Device::prepare(const Layout& cfg, const World& world) {
         buildAS(world);
         slot(120, VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR);
     }
-    VkDescriptorSetLayoutCreateInfo bi{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
-    bi.bindingCount = uint(bindings.size());
-    bi.pBindings = bindings.data();
-    check(vkCreateDescriptorSetLayout(dev, &bi, nullptr, &setLayout));
+    // slots.inc and the ray query mode stay fixed for the life of this Device.
+    // Keep both layouts alive alongside the pipelines that use them.
+    if (!setLayout) {
+        VkDescriptorSetLayoutCreateInfo bi{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
+        bi.bindingCount = uint(bindings.size());
+        bi.pBindings = bindings.data();
+        check(vkCreateDescriptorSetLayout(dev, &bi, nullptr, &setLayout));
+        VkPushConstantRange pushes{VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(Push)};
+        VkPipelineLayoutCreateInfo li{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
+        li.setLayoutCount = 1;
+        li.pSetLayouts = &setLayout;
+        li.pushConstantRangeCount = 1;
+        li.pPushConstantRanges = &pushes;
+        check(vkCreatePipelineLayout(dev, &li, nullptr, &layout));
+    }
     std::vector<VkDescriptorPoolSize> sizes;
     const uint sets = water && gridScale == 2 ? 2u : 1u;
     for (auto [type, count] : poolSizes)
@@ -521,13 +532,6 @@ void Device::prepare(const Layout& cfg, const World& world) {
             vkUpdateDescriptorSets(dev, 1, &w, 0, nullptr);
         }
     }
-    VkPushConstantRange pushes{VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(Push)};
-    VkPipelineLayoutCreateInfo li{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
-    li.setLayoutCount = 1;
-    li.pSetLayouts = &setLayout;
-    li.pushConstantRangeCount = 1;
-    li.pPushConstantRanges = &pushes;
-    check(vkCreatePipelineLayout(dev, &li, nullptr, &layout));
     if (water)
         makeRaster();
     for (int i = 0; i < 2; i++)
@@ -543,19 +547,12 @@ void Device::release() {
             ImGui_ImplVulkan_RemoveTexture(t);
         t = {};
     }
-    // Layout definitions are identical across presets so pipelines stay valid.
-    vkDestroyPipeline(dev, meshPipeline, nullptr);
     vkDestroyImageView(dev, meshDepth.view, nullptr);
     vkDestroyImage(dev, meshDepth.handle, nullptr);
     vkFreeMemory(dev, meshDepth.memory, nullptr);
     meshDepth = {};
-    meshPipeline = {};
-    vkDestroyPipelineLayout(dev, layout, nullptr);
     vkDestroyDescriptorPool(dev, descriptorPool, nullptr);
-    vkDestroyDescriptorSetLayout(dev, setLayout, nullptr);
-    layout = {};
     descriptorPool = {};
-    setLayout = {};
     set = {};
     alternate = {};
     for (auto* a : {&tlas, &blas}) {
@@ -578,6 +575,9 @@ Device::~Device() {
     release();
     for (auto& [name, p] : kernels)
         vkDestroyPipeline(dev, p, nullptr);
+    vkDestroyPipeline(dev, meshPipeline, nullptr);
+    vkDestroyPipelineLayout(dev, layout, nullptr);
+    vkDestroyDescriptorSetLayout(dev, setLayout, nullptr);
     vkDestroyPipelineCache(dev, cache, nullptr);
     vkDestroySampler(dev, clamp, nullptr);
     vkDestroySampler(dev, repeat, nullptr);
